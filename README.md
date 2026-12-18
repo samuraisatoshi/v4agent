@@ -95,6 +95,7 @@ If you use `v4agent` or `v4stream` in academic projects or derivative research, 
   title   = {v4agent and v4stream: Streaming Biological Compression and Agent Gateway Platform},
   version = {0.4.0},
   year    = {2026},
+  url     = {https://github.com/samuraisatoshi/v4agent},
   note    = {Built on the v4zip Klein four-group ontological codec}
 }
 ```

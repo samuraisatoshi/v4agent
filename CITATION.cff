@@ -4,6 +4,7 @@ message: "If you use v4agent or v4stream in academic work or derivative research
 type: software
 version: "0.4.0"
 date-released: "2026-12-18"
+repository-code: "https://github.com/samuraisatoshi/v4agent"
 authors:
   - family-names: "Chagas"
     given-names: "Júlio Fábio de O."
