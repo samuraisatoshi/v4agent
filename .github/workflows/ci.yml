@@ -59,8 +59,8 @@ jobs:
       - name: Verify acyclic dependencies
         working-directory: v4agent
         run: |
-          for pkg in v4proto v4stream v4stream-ffi; do
-            if cargo tree -p "$pkg" | grep -Eq 'tokio|tonic|v4agent'; then
+          for pkg in v4proto v4zip-sys v4stream v4stream-ffi; do
+            if cargo tree -p "$pkg" --prefix none | awk '{print $1}' | grep -Eq '^(tokio|tonic|v4agent)$'; then
               echo "Forbidden dependency detected in $pkg"
               exit 1
             fi
