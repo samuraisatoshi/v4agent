@@ -108,7 +108,7 @@ pub mod ffi {
         ) -> i32;
 
         pub fn v4zip_founder_compress_delta(
-            session: *mut V4ZipFounderSession,
+            session: *const V4ZipFounderSession,
             delta_input: *const u8,
             input_len: usize,
             fastq: u8,
@@ -221,6 +221,7 @@ pub struct FounderEncoder {
 }
 
 unsafe impl Send for FounderEncoder {}
+unsafe impl Sync for FounderEncoder {}
 
 impl FounderEncoder {
     pub fn new(founder_input: &[u8], fastq: bool) -> Result<(Self, Vec<u8>), V4ZipError> {
@@ -250,7 +251,7 @@ impl FounderEncoder {
     }
 
     pub fn compress_delta(
-        &mut self,
+        &self,
         delta_input: &[u8],
         fastq: bool,
         fasta_continuation: bool,

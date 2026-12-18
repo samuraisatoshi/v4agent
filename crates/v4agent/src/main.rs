@@ -7,7 +7,7 @@ use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 use v4agent::{
-    current_unix_ms, ControlLimits, ControlPlane, DataPlaneService, McpServer,
+    current_unix_ms, ConnectServer, ControlLimits, ControlPlane, DataPlaneService, McpServer,
     V4AgentDataPlaneClient, V4AgentDataPlaneServer,
 };
 use v4proto::agent::v1::{QueryRequest, SlicePayloadFormat, TagFilter};
@@ -47,28 +47,42 @@ fn generate_acvc_fasta(target_bytes: usize) -> Vec<u8> {
     out
 }
 
-async fn run_benchmark(size_mb: usize) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_benchmark(size_mb: usize, fast_only: bool) -> Result<(), Box<dyn std::error::Error>> {
     let target_bytes = size_mb * 1024 * 1024;
     let fasta = generate_acvc_fasta(target_bytes);
     let raw_bytes = fasta.len();
 
-    let t0 = Instant::now();
-    let mut v5_archive = Vec::new();
-    let v5_opts = CompressOptions {
-        fastq: false,
-        fast_mode: false,
-        threads: 4,
-        frame_size_bytes: 256 * 1024,
-        keyframe_interval: 8,
-    };
-    compress_stream(fasta.as_slice(), &mut v5_archive, &v5_opts)?;
-    let v5_enc_sec = t0.elapsed().as_secs_f64();
+    let (v5_compressed_bytes, v5_encode_mbs, v5_decode_mbs, bench_archive) = if fast_only {
+        (0usize, 0.0f64, 0.0f64, None)
+    } else {
+        let t0 = Instant::now();
+        let mut v5_archive = Vec::new();
+        let v5_opts = CompressOptions {
+            fastq: false,
+            fast_mode: false,
+            threads: 4,
+            frame_size_bytes: 256 * 1024,
+            keyframe_interval: 8,
+        };
+        compress_stream(fasta.as_slice(), &mut v5_archive, &v5_opts)?;
+        let v5_enc_sec = t0.elapsed().as_secs_f64();
 
-    let t1 = Instant::now();
-    let mut v5_restored = Vec::with_capacity(raw_bytes);
-    decompress_stream(v5_archive.as_slice(), &mut v5_restored, 4, usize::MAX)?;
-    let v5_dec_sec = t1.elapsed().as_secs_f64();
-    assert_eq!(v5_restored.len(), raw_bytes);
+        let t1 = Instant::now();
+        let mut v5_restored = Vec::with_capacity(raw_bytes);
+        decompress_stream(v5_archive.as_slice(), &mut v5_restored, 4, usize::MAX)?;
+        let v5_dec_sec = t1.elapsed().as_secs_f64();
+        assert_eq!(v5_restored.len(), raw_bytes);
+        drop(v5_restored);
+
+        let mb = raw_bytes as f64 / (1024.0 * 1024.0);
+        let len = v5_archive.len();
+        (
+            len,
+            mb / v5_enc_sec.max(1e-9),
+            mb / v5_dec_sec.max(1e-9),
+            Some(v5_archive),
+        )
+    };
 
     let t2 = Instant::now();
     let mut fast_archive = Vec::new();
@@ -87,10 +101,13 @@ async fn run_benchmark(size_mb: usize) -> Result<(), Box<dyn std::error::Error>>
     decompress_stream(fast_archive.as_slice(), &mut fast_restored, 4, usize::MAX)?;
     let fast_dec_sec = t3.elapsed().as_secs_f64();
     assert_eq!(fast_restored.len(), raw_bytes);
+    drop(fast_restored);
+    drop(fasta);
 
+    let archive_for_grpc = bench_archive.unwrap_or_else(|| fast_archive.clone());
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let tmp_path = std::env::temp_dir().join(format!("acvc_bench_{}_{}.v4z", std::process::id(), nanos));
-    fs::write(&tmp_path, &v5_archive)?;
+    fs::write(&tmp_path, &archive_for_grpc)?;
 
     let control = ControlPlane::new(ControlLimits {
         max_records: 100_000,
@@ -156,9 +173,10 @@ async fn run_benchmark(size_mb: usize) -> Result<(), Box<dyn std::error::Error>>
         serde_json::to_string_pretty(&serde_json::json!({
             "rawBytes": raw_bytes,
             "rawMegabytes": mb,
-            "v5CompressedBytes": v5_archive.len(),
-            "v5EncodeThroughputMBs": mb / v5_enc_sec.max(1e-9),
-            "v5DecodeThroughputMBs": mb / v5_dec_sec.max(1e-9),
+            "fastOnly": fast_only,
+            "v5CompressedBytes": v5_compressed_bytes,
+            "v5EncodeThroughputMBs": v5_encode_mbs,
+            "v5DecodeThroughputMBs": v5_decode_mbs,
             "fastCompressedBytes": fast_archive.len(),
             "fastEncodeThroughputMBs": mb / fast_enc_sec.max(1e-9),
             "fastDecodeThroughputMBs": mb / fast_dec_sec.max(1e-9),
@@ -214,8 +232,37 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if args.len() >= 2 && args[1] == "connect" {
+        let mut bind = "127.0.0.1:8080".to_string();
+        let mut i = 2usize;
+        while i < args.len() {
+            if args[i] == "--bind" && i + 1 < args.len() {
+                bind = args[i + 1].clone();
+                i += 1;
+            }
+            i += 1;
+        }
+        let listener = match TcpListener::bind(&bind).await {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("connect bind error: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let srv = ConnectServer::new(
+            ControlPlane::new(ControlLimits::default()),
+            DataPlaneService::default(),
+        );
+        if let Err(e) = srv.serve_with_incoming(listener).await {
+            eprintln!("ConnectRPC server error: {e}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+
     if args.len() >= 2 && args[1] == "benchmark" {
         let mut size_mb = 32usize;
+        let mut fast_only = false;
         let mut i = 2usize;
         while i < args.len() {
             if args[i] == "--size-mb" && i + 1 < args.len() {
@@ -223,10 +270,12 @@ async fn main() -> ExitCode {
                     size_mb = v.max(1);
                 }
                 i += 1;
+            } else if args[i] == "--fast-only" {
+                fast_only = true;
             }
             i += 1;
         }
-        if let Err(e) = run_benchmark(size_mb).await {
+        if let Err(e) = run_benchmark(size_mb, fast_only).await {
             eprintln!("benchmark error: {e}");
             return ExitCode::FAILURE;
         }

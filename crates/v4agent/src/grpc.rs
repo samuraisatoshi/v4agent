@@ -36,13 +36,17 @@ impl DataPlaneService {
             chunk_bytes: chunk_bytes.max(1024),
         }
     }
+
+    pub fn chunk_bytes(&self) -> usize {
+        self.chunk_bytes
+    }
 }
 
-fn stream_from_source<S: ByteRangeSource>(
+pub(crate) fn drive_slice_source<S: ByteRangeSource, F: FnMut(SliceChunk) -> bool>(
     source: S,
     ticket: &SliceTicket,
     chunk_bytes: usize,
-    tx: &mpsc::Sender<Result<SliceChunk, Status>>,
+    mut emit: F,
 ) -> Result<(), Status> {
     let archive = IndexedArchive::open(source)
         .map_err(|e| Status::not_found(format!("failed to open archive: {e}")))?;
@@ -66,7 +70,7 @@ fn stream_from_source<S: ByteRangeSource>(
                 Vec::new(),
                 true,
             );
-            let _ = tx.blocking_send(Ok(empty));
+            let _ = emit(empty);
             return Ok(());
         }
 
@@ -94,7 +98,7 @@ fn stream_from_source<S: ByteRangeSource>(
                     is_final,
                 );
                 seq += 1;
-                if tx.blocking_send(Ok(chunk)).is_err() {
+                if !emit(chunk) {
                     return Ok(());
                 }
             }
@@ -114,7 +118,7 @@ fn stream_from_source<S: ByteRangeSource>(
             Vec::new(),
             true,
         );
-        let _ = tx.blocking_send(Ok(empty));
+        let _ = emit(empty);
         return Ok(());
     }
 
@@ -135,11 +139,22 @@ fn stream_from_source<S: ByteRangeSource>(
             slice.to_vec(),
             is_final,
         );
-        if tx.blocking_send(Ok(chunk)).is_err() {
+        if !emit(chunk) {
             return Ok(());
         }
     }
     Ok(())
+}
+
+fn stream_from_source<S: ByteRangeSource>(
+    source: S,
+    ticket: &SliceTicket,
+    chunk_bytes: usize,
+    tx: &mpsc::Sender<Result<SliceChunk, Status>>,
+) -> Result<(), Status> {
+    drive_slice_source(source, ticket, chunk_bytes, |chunk| {
+        tx.blocking_send(Ok(chunk)).is_ok()
+    })
 }
 
 #[tonic::async_trait]
@@ -165,7 +180,7 @@ impl V4AgentDataPlane for DataPlaneService {
         let (tx, rx) = mpsc::channel(16);
 
         tokio::task::spawn_blocking(move || {
-            let res = if resolved.starts_with("http://") {
+            let res = if resolved.starts_with("http://") || resolved.starts_with("https://") {
                 match HttpRangeSource::connect(&resolved) {
                     Ok(src) => stream_from_source(src, &ticket, chunk_bytes, &tx),
                     Err(e) => Err(Status::unavailable(e.to_string())),

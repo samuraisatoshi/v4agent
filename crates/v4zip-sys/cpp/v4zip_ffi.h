@@ -101,7 +101,7 @@ int32_t v4zip_founder_create(
     size_t err_buf_len);
 
 int32_t v4zip_founder_compress_delta(
-    V4ZipFounderSession* session,
+    const V4ZipFounderSession* session,
     const uint8_t* delta_input,
     size_t input_len,
     uint8_t fastq,

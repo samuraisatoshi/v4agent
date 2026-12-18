@@ -87,7 +87,7 @@ impl<R: Read> BufRead for TransparentReader<R> {
     }
 }
 
-fn line_content(line: &[u8]) -> &[u8] {
+pub(crate) fn line_content(line: &[u8]) -> &[u8] {
     let mut end = line.len();
     if end > 0 && line[end - 1] == b'\n' {
         end -= 1;
@@ -98,7 +98,7 @@ fn line_content(line: &[u8]) -> &[u8] {
     &line[..end]
 }
 
-fn parse_header_metadata(header_line: &[u8]) -> (String, String, Vec<(String, String)>) {
+pub(crate) fn parse_header_metadata(header_line: &[u8]) -> (String, String, Vec<(String, String)>) {
     let content = line_content(header_line);
     let text = String::from_utf8_lossy(content).into_owned();
     let stripped = text

@@ -2,15 +2,17 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::net::TcpListener;
+use prost::Message;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 use tonic::Code;
 use v4agent::{
-    compute_ticket_digest, current_unix_ms, ControlLimits, ControlPlane, DataPlaneService,
-    V4AgentDataPlaneClient, V4AgentDataPlaneServer,
+    compute_ticket_digest, current_unix_ms, ConnectServer, ControlLimits, ControlPlane,
+    DataPlaneService, V4AgentDataPlaneClient, V4AgentDataPlaneServer,
 };
-use v4proto::agent::v1::{QueryRequest, SlicePayloadFormat, TagFilter};
+use v4proto::agent::v1::{QueryRequest, SliceChunk, SliceManifest, SlicePayloadFormat, TagFilter};
 use v4proto::verify_slice_chunk;
 use v4stream::{compress_stream, decompress_stream, CompressOptions};
 
@@ -174,4 +176,166 @@ async fn stage2_grpc_binary_streaming_and_ticket_security() {
     assert_eq!(err_expired.code(), Code::FailedPrecondition);
 
     server_handle.abort();
+}
+
+async fn post_connect_http(
+    addr: std::net::SocketAddr,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+) -> (u16, String, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect connectrpc");
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await.expect("write head");
+    stream.write_all(body).await.expect("write body");
+    stream.flush().await.expect("flush");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.expect("read resp");
+    let hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("http head end");
+    let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]);
+    let mut lines = hdr_str.split("\r\n");
+    let status_line = lines.next().expect("status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse()
+        .expect("parse status");
+    let mut resp_ct = String::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-type") {
+                resp_ct = v.trim().to_ascii_lowercase();
+            }
+        }
+    }
+    (status, resp_ct, raw[hdr_end + 4..].to_vec())
+}
+
+#[tokio::test]
+async fn connectrpc_stage1_and_binary_stage2_stream() {
+    let tmp = TempDirGuard::new("v4agent_connectrpc");
+    let archive_path = tmp.path.join("connect.v4z");
+    let (full_fasta, expected_tp53) = generate_fasta(60, 2048);
+    let mut archive_bytes = Vec::new();
+    let opts = CompressOptions {
+        fastq: false,
+        fast_mode: false,
+        threads: 2,
+        frame_size_bytes: 16 * 1024,
+        keyframe_interval: 4,
+    };
+    compress_stream(full_fasta.as_slice(), &mut archive_bytes, &opts).expect("compress");
+    fs::write(&archive_path, &archive_bytes).expect("write");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = ConnectServer::new(
+        ControlPlane::new(ControlLimits {
+            max_records: 10_000,
+            max_decoded_bytes: 32 * 1024 * 1024,
+            max_response_bytes: 4 * 1024 * 1024,
+            ticket_ttl_ms: 120_000,
+        }),
+        DataPlaneService::with_chunk_bytes(4096),
+    );
+    let handle = tokio::spawn(async move {
+        let _ = srv.serve_with_incoming(listener).await;
+    });
+
+    let inspect_req = serde_json::json!({
+        "archiveUri": archive_path.to_string_lossy()
+    })
+    .to_string();
+    let (st, ct, body) = post_connect_http(
+        addr,
+        "/v4proto.agent.v1.ControlPlane/Inspect",
+        "application/json",
+        inspect_req.as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(ct.starts_with("application/json"));
+    let inspect_json: serde_json::Value = serde_json::from_slice(&body).expect("inspect json");
+    assert_eq!(inspect_json["recordCount"], 60);
+
+    let issue_req = serde_json::json!({
+        "archiveUri": archive_path.to_string_lossy(),
+        "tagFilters": [{"key": "gene", "value": "TP53"}],
+        "preferredFormat": SlicePayloadFormat::DecodedFasta as i32,
+        "includeOntologyDiff": true
+    })
+    .to_string();
+    let (st, _, body) = post_connect_http(
+        addr,
+        "/v4proto.agent.v1.ControlPlane/IssueSliceTicket",
+        "application/json",
+        issue_req.as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let manifest: SliceManifest = serde_json::from_slice(&body).expect("decode manifest");
+    let ticket = manifest.slice_ticket.expect("ticket");
+
+    let encoded_ticket = ticket.encode_to_vec();
+    let mut connect_req = Vec::with_capacity(5 + encoded_ticket.len());
+    connect_req.push(0x00u8);
+    connect_req.extend_from_slice(&(encoded_ticket.len() as u32).to_be_bytes());
+    connect_req.extend_from_slice(&encoded_ticket);
+
+    let (st, ct, framed) = post_connect_http(
+        addr,
+        "/v4proto.agent.v1.V4AgentDataPlane/StreamSlice",
+        "application/connect+proto",
+        &connect_req,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(ct.starts_with("application/connect+proto"));
+
+    let mut pos = 0usize;
+    let mut reassembled = Vec::new();
+    let mut saw_eos = false;
+    while pos < framed.len() {
+        let flags = framed[pos];
+        let len = u32::from_be_bytes([
+            framed[pos + 1],
+            framed[pos + 2],
+            framed[pos + 3],
+            framed[pos + 4],
+        ]) as usize;
+        let payload = &framed[pos + 5..pos + 5 + len];
+        pos += 5 + len;
+        if flags & 0x02 != 0 {
+            saw_eos = true;
+            assert_eq!(payload, b"{}");
+        } else {
+            let chunk = SliceChunk::decode(payload).expect("decode chunk");
+            verify_slice_chunk(&chunk).expect("verify chunk");
+            reassembled.extend_from_slice(&chunk.payload);
+        }
+    }
+    assert!(saw_eos);
+    assert_eq!(reassembled, expected_tp53);
+
+    let mut tampered = ticket;
+    tampered.estimated_decoded_bytes += 1;
+    let t_bytes = tampered.encode_to_vec();
+    let mut bad_req = Vec::with_capacity(5 + t_bytes.len());
+    bad_req.push(0x00u8);
+    bad_req.extend_from_slice(&(t_bytes.len() as u32).to_be_bytes());
+    bad_req.extend_from_slice(&t_bytes);
+    let (bad_st, _, _) = post_connect_http(
+        addr,
+        "/v4proto.agent.v1.V4AgentDataPlane/StreamSlice",
+        "application/connect+proto",
+        &bad_req,
+    )
+    .await;
+    assert_eq!(bad_st, 400);
+
+    handle.abort();
 }

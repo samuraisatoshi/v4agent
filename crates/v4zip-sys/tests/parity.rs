@@ -246,7 +246,7 @@ fn one_hop_founder_and_multi_deltas() {
     let mut delta_2 = build_synthetic_fasta(14 * 1024);
     delta_2.extend_from_slice(b">extra_delta_2\nGGGGCCCCAAAATTTTACGTACGT\n");
 
-    let (mut encoder, founder_frame) =
+    let (encoder, founder_frame) =
         v4zip_sys::FounderEncoder::new(&founder_data, false).expect("create founder");
     let frame_1 = encoder
         .compress_delta(&delta_1, false, false)

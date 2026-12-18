@@ -249,3 +249,30 @@ fn paired_end_r1_r2_dedup_overlap_and_lossless() {
     assert_eq!(restored_r1, r1);
     assert_eq!(restored_r2, r2);
 }
+
+#[test]
+fn https_range_url_parsing_and_tls_routing() {
+    assert_eq!(
+        v4stream::http_range::parse_range_url_info("https://example.org/data/sample.v4z")
+            .expect("https default port"),
+        (true, "example.org:443".to_string(), "/data/sample.v4z".to_string())
+    );
+    assert_eq!(
+        v4stream::http_range::parse_range_url_info("https://[::1]:8443/a.v4z")
+            .expect("https ipv6"),
+        (true, "[::1]:8443".to_string(), "/a.v4z".to_string())
+    );
+    assert_eq!(
+        v4stream::http_range::parse_range_url_info("http://localhost:9000/b.v4z")
+            .expect("http port"),
+        (false, "localhost:9000".to_string(), "/b.v4z".to_string())
+    );
+    assert!(matches!(
+        v4stream::http_range::parse_range_url_info("ftp://example.org/a.v4z"),
+        Err(StreamError::Http(_))
+    ));
+    assert!(matches!(
+        HttpRangeSource::connect("https://127.0.0.1:1/archive.v4z"),
+        Err(StreamError::Io(_))
+    ));
+}

@@ -2,8 +2,8 @@ use std::ffi::CStr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use v4stream::{
-    compress_stream, decompress_stream, CompressOptions, FileRangeSource, IndexedArchive,
-    MemoryRangeSource, StreamError,
+    CompressOptions, FileRangeSource, IndexedArchive, MemoryRangeSource, StreamDecoder,
+    StreamEncoder, StreamError,
 };
 
 pub const V4STREAM_OK: i32 = 0;
@@ -38,16 +38,13 @@ enum EncoderState {
 
 #[allow(non_camel_case_types)]
 pub struct v4stream_enc_t {
-    opts: CompressOptions,
-    buf: Vec<u8>,
+    inner: StreamEncoder,
     state: EncoderState,
 }
 
 #[allow(non_camel_case_types)]
 pub struct v4stream_dec_t {
-    threads: usize,
-    max_output: usize,
-    buf: Vec<u8>,
+    inner: StreamDecoder,
 }
 
 enum IndexBacking {
@@ -99,7 +96,7 @@ fn guard_ffi<F: FnOnce() -> i32>(f: F) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn v4stream_abi_version() -> u32 {
-    1
+    2
 }
 
 #[no_mangle]
@@ -154,9 +151,12 @@ pub extern "C" fn v4stream_encoder_new(
                 },
             }
         };
+        let inner = match StreamEncoder::new(compress_opts) {
+            Ok(e) => e,
+            Err(err) => return map_stream_error(err),
+        };
         let enc = Box::new(v4stream_enc_t {
-            opts: compress_opts,
-            buf: Vec::new(),
+            inner,
             state: EncoderState::Open,
         });
         unsafe {
@@ -182,8 +182,33 @@ pub extern "C" fn v4stream_encoder_push(
         }
         if len > 0 {
             let slice = unsafe { std::slice::from_raw_parts(data, len) };
-            enc_ref.buf.extend_from_slice(slice);
+            if let Err(err) = enc_ref.inner.push(slice) {
+                return map_stream_error(err);
+            }
         }
+        V4STREAM_OK
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn v4stream_encoder_pull(
+    enc: *mut v4stream_enc_t,
+    out_chunk: *mut v4stream_buffer_t,
+) -> i32 {
+    guard_ffi(|| {
+        if enc.is_null() || out_chunk.is_null() {
+            return V4STREAM_ERR_INVALID_ARG;
+        }
+        let enc_ref = unsafe { &mut *enc };
+        if !matches!(enc_ref.state, EncoderState::Open) {
+            return V4STREAM_ERR_INVALID_ARG;
+        }
+        unsafe {
+            (*out_chunk).data = std::ptr::null_mut();
+            (*out_chunk).len = 0;
+        }
+        let chunk = enc_ref.inner.pull();
+        write_owned_buffer(chunk, out_chunk);
         V4STREAM_OK
     })
 }
@@ -206,9 +231,8 @@ pub extern "C" fn v4stream_encoder_finish(
             (*out_archive).len = 0;
         }
         enc_ref.state = EncoderState::Finished;
-        let mut archive = Vec::new();
-        match compress_stream(enc_ref.buf.as_slice(), &mut archive, &enc_ref.opts) {
-            Ok(_) => {
+        match enc_ref.inner.finish() {
+            Ok(archive) => {
                 write_owned_buffer(archive, out_archive);
                 V4STREAM_OK
             }
@@ -230,7 +254,7 @@ pub extern "C" fn v4stream_encoder_free(enc: *mut v4stream_enc_t) {
 
 #[no_mangle]
 pub extern "C" fn v4stream_decoder_new(
-    threads: u32,
+    _threads: u32,
     max_output: usize,
     out_dec: *mut *mut v4stream_dec_t,
 ) -> i32 {
@@ -241,14 +265,13 @@ pub extern "C" fn v4stream_decoder_new(
         unsafe {
             *out_dec = std::ptr::null_mut();
         }
+        let resolved_max = if max_output == 0 {
+            usize::MAX
+        } else {
+            max_output
+        };
         let dec = Box::new(v4stream_dec_t {
-            threads: threads as usize,
-            max_output: if max_output == 0 {
-                usize::MAX
-            } else {
-                max_output
-            },
-            buf: Vec::new(),
+            inner: StreamDecoder::new(resolved_max),
         });
         unsafe {
             *out_dec = Box::into_raw(dec);
@@ -270,7 +293,7 @@ pub extern "C" fn v4stream_decoder_push(
         let dec_ref = unsafe { &mut *dec };
         if len > 0 {
             let slice = unsafe { std::slice::from_raw_parts(data, len) };
-            dec_ref.buf.extend_from_slice(slice);
+            dec_ref.inner.push(slice);
         }
         V4STREAM_OK
     })
@@ -290,15 +313,8 @@ pub extern "C" fn v4stream_decoder_pull(
             (*out_data).len = 0;
         }
         let dec_ref = unsafe { &mut *dec };
-        let mut restored = Vec::new();
-        match decompress_stream(
-            dec_ref.buf.as_slice(),
-            &mut restored,
-            dec_ref.threads,
-            dec_ref.max_output,
-        ) {
-            Ok(_) => {
-                dec_ref.buf.clear();
+        match dec_ref.inner.pull() {
+            Ok(restored) => {
                 write_owned_buffer(restored, out_data);
                 V4STREAM_OK
             }

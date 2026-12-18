@@ -47,6 +47,10 @@ int32_t v4stream_encoder_push(
     const uint8_t* data,
     size_t len);
 
+int32_t v4stream_encoder_pull(
+    v4stream_enc_t* enc,
+    v4stream_buffer_t* out_chunk);
+
 int32_t v4stream_encoder_finish(
     v4stream_enc_t* enc,
     v4stream_buffer_t* out_archive);

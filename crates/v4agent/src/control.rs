@@ -115,7 +115,7 @@ fn map_open_error(err: StreamError, uri: &str) -> AgentError {
 
 pub fn load_footer(archive_uri: &str) -> Result<V4FooterIndex, AgentError> {
     let resolved = resolve_archive_path(archive_uri)?;
-    if resolved.starts_with("http://") {
+    if resolved.starts_with("http://") || resolved.starts_with("https://") {
         let src = HttpRangeSource::connect(&resolved).map_err(|e| map_open_error(e, archive_uri))?;
         let idx = IndexedArchive::open(src).map_err(|e| map_open_error(e, archive_uri))?;
         Ok(idx.footer().clone())

@@ -1,0 +1,82 @@
+name: v4agent-ci
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: macos-14
+    steps:
+      - name: Checkout v4agent
+        uses: actions/checkout@v4
+        with:
+          path: v4agent
+
+      - name: Checkout sibling v4zip codec
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/v4zip
+          path: v4zip
+        continue-on-error: true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install native dependencies
+        run: brew install zstd ripgrep
+
+      - name: Configure V4ZIP_ROOT
+        run: |
+          if [ -d "${{ github.workspace }}/v4zip" ]; then
+            echo "V4ZIP_ROOT=${{ github.workspace }}/v4zip" >> "$GITHUB_ENV"
+          elif [ -n "${{ vars.V4ZIP_ROOT }}" ]; then
+            echo "V4ZIP_ROOT=${{ vars.V4ZIP_ROOT }}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Verify acyclic dependencies
+        working-directory: v4agent
+        run: |
+          for pkg in v4proto v4stream v4stream-ffi; do
+            if cargo tree -p "$pkg" | grep -Eq 'tokio|tonic|v4agent'; then
+              echo "Forbidden dependency detected in $pkg"
+              exit 1
+            fi
+          done
+
+      - name: Verify zero comments in source files
+        working-directory: v4agent
+        run: |
+          if rg -n '(^|[^:/])//|/\*|\*/' crates/ proto/ spec/; then
+            echo "Comments are forbidden in source files"
+            exit 1
+          fi
+
+      - name: Build workspace and C99 FFI library
+        working-directory: v4agent
+        run: |
+          cargo build --workspace
+          cargo build -p v4stream-ffi
+
+      - name: Run workspace unit, integration, and C99 tests
+        working-directory: v4agent
+        run: cargo test --workspace
+
+      - name: Run release fast-mode throughput test
+        working-directory: v4agent
+        run: cargo test --release -p v4stream --test streaming_tests fast_mode_throughput_and_sha256_lossless
+
+      - name: Install and run SPOCK formal verification
+        working-directory: v4agent
+        run: |
+          if ! command -v spock >/dev/null 2>&1; then
+            cargo install spock --locked
+          fi
+          spock lint spec/
+          spock check spec/
+          spock prove --filter prove_ spec/

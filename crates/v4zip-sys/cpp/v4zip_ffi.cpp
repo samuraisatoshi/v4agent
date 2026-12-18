@@ -2,19 +2,69 @@
 #include "v4zip/archive.hpp"
 #include "v4zip/ontology/historical_sequence_port.hpp"
 #include "v4zip/ontology/sequence_ontology.hpp"
-#include "compute/motif_scanner_factory.hpp"
+#include "v4zip/v4.hpp"
 #include "detail/bytes.hpp"
-#include "ontology/persistent_homology_session.hpp"
+#include "detail/dna_config.hpp"
+#include "detail/predictor_v3.hpp"
+#include "detail/range.hpp"
+#include "detail/side_streams.hpp"
+#include "fastq/active_quality_codec.hpp"
+#include "fastq/columnar_structure_codec.hpp"
+#include "fastq/header_ontology_codec.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <vector>
 
 namespace {
+
+constexpr std::size_t kStreamCount = 8;
+constexpr std::size_t kHeaderSize = 48 + 32 * kStreamCount;
+constexpr std::array<std::uint8_t, 8> kMagic{'V', '4', 'Z', 'I', 'P', 'N', 'E', 'W'};
+constexpr std::uint8_t kOntologicalStrategyTag = 5u;
+constexpr std::size_t kFounderBuckets = std::size_t{1} << 16;
+constexpr std::size_t kLocalBuckets = std::size_t{1} << 14;
+std::mutex g_predictor_mutex;
+
+enum CompactStream : std::size_t {
+    kDnaStream = 0,
+    kStructureStream = 1,
+    kIdentifierStream = 2,
+    kCaseStream = 3,
+    kAmbiguityStream = 4,
+    kTerminatorStream = 5,
+    kSeparatorStream = 6,
+    kQualityStream = 7
+};
+
+struct CompactSlot {
+    std::uint32_t word = 0;
+    std::uint32_t end_tr = 0;
+};
+
+struct CompactBucket {
+    CompactSlot s[2]{};
+
+    void push(std::uint32_t w, std::uint32_t et) noexcept {
+        s[1] = s[0];
+        s[0] = {w, et};
+    }
+};
+
+inline std::uint32_t mix32(std::uint32_t x) noexcept {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
 
 void write_error(char* err_buf, size_t err_buf_len, const char* msg) noexcept {
     if (!err_buf || err_buf_len == 0) {
@@ -159,11 +209,442 @@ public:
     }
 };
 
+struct CompactLine {
+    std::size_t start;
+    std::size_t content_end;
+    std::size_t end;
+};
+
+CompactLine next_line(const v4zip::Bytes& input, std::size_t& pos) {
+    const auto start = pos;
+    while (pos < input.size() && input[pos] != '\n') ++pos;
+    auto content_end = pos;
+    if (pos < input.size() && pos > start && input[pos - 1] == '\r') --content_end;
+    if (pos < input.size()) ++pos;
+    return {start, content_end, pos};
+}
+
+int dna_symbol(std::uint8_t c) noexcept {
+    switch (c) {
+        case 'A': case 'a': return 0;
+        case 'C': case 'c': return 1;
+        case 'G': case 'g': return 2;
+        case 'T': case 't': return 3;
+        default: return -1;
+    }
+}
+
+struct CompactRawStreams {
+    std::array<v4zip::Bytes, kStreamCount> data;
+    std::vector<std::size_t> identifiers;
+    std::vector<std::size_t> separators;
+    std::vector<std::size_t> quality_boundaries;
+    std::vector<std::uint8_t> quality_ambig_mask;
+    v4zip::detail::DnaConfig config;
+};
+
+CompactRawStreams decompose_compact(const v4zip::Bytes& input, bool fastq, bool fasta_continuation) {
+    CompactRawStreams s;
+    auto emit = [&](const CompactLine& line, unsigned type) {
+        const auto length = line.content_end - line.start;
+        auto& structure = s.data[kStructureStream];
+        structure.push_back(static_cast<std::uint8_t>(type));
+        v4zip::detail::varint(structure, length);
+        s.data[kTerminatorStream].push_back(static_cast<std::uint8_t>(line.end - line.content_end));
+        if (type != 1) {
+            if (type == 0 && !fastq) s.config.record_boundaries.push_back(s.data[kDnaStream].size());
+            const auto stream = type == 0 ? kIdentifierStream : (type == 2 ? kSeparatorStream : kQualityStream);
+            auto& target = s.data[stream];
+            target.insert(
+                target.end(),
+                input.begin() + static_cast<std::ptrdiff_t>(line.start),
+                input.begin() + static_cast<std::ptrdiff_t>(line.content_end));
+            if (type == 0) s.identifiers.push_back(length);
+            else if (type == 2) s.separators.push_back(length);
+            return;
+        }
+        auto& dna = s.data[kDnaStream];
+        const auto before = dna.size();
+        if (fastq) {
+            s.config.record_boundaries.push_back(before);
+            s.quality_boundaries.push_back(s.quality_ambig_mask.size());
+        }
+        std::size_t previous = line.start;
+        for (auto i = line.start; i < line.content_end;) {
+            const auto base = dna_symbol(input[i]);
+            if (base >= 0) {
+                auto& cases = s.data[kCaseStream];
+                if (dna.size() % 8 == 0) cases.push_back(0);
+                if (input[i] >= 'a' && input[i] <= 'z') {
+                    cases.back() |= static_cast<std::uint8_t>(1u << (dna.size() % 8));
+                }
+                dna.push_back(static_cast<std::uint8_t>(base));
+                if (fastq) s.quality_ambig_mask.push_back(0u);
+                ++i;
+            } else {
+                const auto start = i++;
+                while (i < line.content_end && input[i] == input[start]) ++i;
+                auto& ambiguity = s.data[kAmbiguityStream];
+                v4zip::detail::varint(ambiguity, start - previous);
+                v4zip::detail::varint(ambiguity, i - start);
+                ambiguity.push_back(input[start]);
+                if (fastq) s.quality_ambig_mask.insert(s.quality_ambig_mask.end(), i - start, 1u);
+                previous = i;
+            }
+        }
+        v4zip::detail::varint(structure, dna.size() - before);
+    };
+
+    std::size_t pos = 0;
+    if (!fastq) {
+        if (!fasta_continuation && !input.empty() && input[0] != '>') {
+            v4zip::detail::fail("FASTA must start with a header");
+        }
+        while (pos < input.size()) {
+            const auto line = next_line(input, pos);
+            emit(line, (line.start < input.size() && input[line.start] == '>') ? 0 : 1);
+        }
+    } else {
+        if (fasta_continuation) v4zip::detail::fail("FASTQ does not support continuation frames");
+        while (pos < input.size()) {
+            const auto header = next_line(input, pos);
+            if (header.content_end == header.start || input[header.start] != '@' || pos == input.size()) {
+                v4zip::detail::fail("invalid FASTQ header");
+            }
+            const auto sequence = next_line(input, pos);
+            if (pos == input.size()) v4zip::detail::fail("truncated FASTQ sequence");
+            const auto separator = next_line(input, pos);
+            if (separator.content_end == separator.start || input[separator.start] != '+' ||
+                (pos == input.size() && (sequence.content_end != sequence.start || separator.end == separator.content_end))) {
+                v4zip::detail::fail("invalid FASTQ separator");
+            }
+            const auto quality = next_line(input, pos);
+            if (sequence.content_end - sequence.start != quality.content_end - quality.start) {
+                v4zip::detail::fail("FASTQ sequence and quality lengths differ");
+            }
+            emit(header, 0);
+            emit(sequence, 1);
+            emit(separator, 2);
+            emit(quality, 3);
+        }
+    }
+    return s;
+}
+
+v4zip::Bytes encode_compact_dna(
+    const v4zip::Bytes& dna,
+    const FrozenFounderStore* founder_store,
+    const std::vector<CompactBucket>* founder_tbl16) {
+    if (dna.empty()) {
+        v4zip::detail::RangeEncoder empty_enc;
+        return empty_enc.finish();
+    }
+
+    constexpr unsigned K16 = v4zip::ontology::MdlAdmissionPolicy::kMotifLength;
+    const std::uint64_t mask16 = v4zip::word_mask(K16);
+    const std::size_t n = dna.size();
+    const std::uint64_t page_offset = founder_store ? founder_store->total_bases() : 0ull;
+
+    std::vector<CompactBucket> local_tbl16(kLocalBuckets);
+
+    v4zip::Bytes tokens;
+    v4zip::Bytes literals;
+    tokens.reserve(n / 64u + 64u);
+    literals.reserve(n / 4u + 64u);
+
+    std::size_t lit_start = 0;
+    auto flush_lits = [&](std::size_t upto) {
+        if (upto <= lit_start) return;
+        const std::size_t run = upto - lit_start;
+        tokens.push_back(static_cast<std::uint8_t>(v4zip::ontology::OntologicalTokenKind::LiteralRun));
+        v4zip::detail::varint(tokens, run);
+        literals.insert(
+            literals.end(),
+            dna.begin() + static_cast<std::ptrdiff_t>(lit_start),
+            dna.begin() + static_cast<std::ptrdiff_t>(upto));
+        lit_start = upto;
+    };
+
+    auto get_global_base = [&](std::uint64_t gpos) -> std::uint8_t {
+        if (gpos < page_offset) {
+            return founder_store->get_base(gpos);
+        }
+        return static_cast<std::uint8_t>(dna[static_cast<std::size_t>(gpos - page_offset)] & 3u);
+    };
+
+    std::uint64_t w16 = 0;
+    std::size_t i = 0;
+    while (i < n) {
+        w16 = ((w16 << 2u) | (dna[i] & 3u)) & mask16;
+        const bool has16 = (i + 1u >= K16) && (i + 1u - K16 >= lit_start);
+        if (!has16) {
+            if (i + 1u >= K16 && ((i + 1u) & 3u) == 0u) {
+                const auto c16 = v4zip::canonical_word(w16, K16);
+                const std::uint32_t w32 = static_cast<std::uint32_t>(c16.word);
+                const std::size_t lidx = mix32(w32) & (kLocalBuckets - 1u);
+                local_tbl16[lidx].push(w32, static_cast<std::uint32_t>(((i + 1u) << 2u) | c16.transform));
+            }
+            ++i;
+            continue;
+        }
+
+        const std::size_t start16 = i + 1u - K16;
+        const auto c16 = v4zip::canonical_word(w16, K16);
+        const std::uint32_t w32 = static_cast<std::uint32_t>(c16.word);
+        const std::uint32_t h = mix32(w32);
+
+        std::size_t best_match_start = 0;
+        std::size_t best_len = 0;
+        std::uint64_t best_dist = 0;
+        std::uint8_t best_flags = 0;
+        std::int32_t best_gain = 0;
+
+        auto evaluate_anchor = [&](std::uint64_t prev_end_global, unsigned prev_tr) {
+            if (prev_end_global < K16) return;
+            const std::uint64_t prev_start_global = prev_end_global - K16;
+            const std::uint64_t cur_start_global = page_offset + start16;
+            if (prev_start_global >= cur_start_global) return;
+
+            const unsigned rel = static_cast<unsigned>(c16.transform) ^ prev_tr;
+            const bool rev_dir = (rel & 1u) != 0;
+            const unsigned comp = (rel & 2u) ? 3u : 0u;
+            std::uint64_t src_global = rev_dir ? (prev_end_global - 1ull) : prev_start_global;
+            if (src_global >= cur_start_global) return;
+
+            std::size_t tgt_local = start16;
+            while (tgt_local > lit_start) {
+                const std::uint64_t next_tgt_global = page_offset + tgt_local - 1ull;
+                if (!rev_dir) {
+                    if (src_global == 0ull) break;
+                    if (((get_global_base(src_global - 1ull) ^ comp) & 3u) != (dna[tgt_local - 1u] & 3u)) break;
+                    --tgt_local;
+                    --src_global;
+                } else {
+                    if (src_global + 1ull >= next_tgt_global) break;
+                    if (((get_global_base(src_global + 1ull) ^ comp) & 3u) != (dna[tgt_local - 1u] & 3u)) break;
+                    --tgt_local;
+                    ++src_global;
+                }
+            }
+
+            const std::uint64_t tgt_global = page_offset + tgt_local;
+            const std::uint64_t dist = tgt_global - src_global;
+            const std::uint64_t max_target = n - tgt_local;
+            const std::uint64_t max_source = rev_dir
+                ? (src_global + 1ull)
+                : std::min<std::uint64_t>(dist, (page_offset + n) - src_global);
+            const std::size_t cap = static_cast<std::size_t>(std::min<std::uint64_t>({32768ull, max_target, max_source}));
+            if (cap < K16) return;
+
+            std::size_t ext = 0;
+            while (ext < cap) {
+                const std::uint64_t s_idx = rev_dir ? (src_global - ext) : (src_global + ext);
+                if (((get_global_base(s_idx) ^ comp) & 3u) != (dna[tgt_local + ext] & 3u)) break;
+                ++ext;
+            }
+            if (tgt_local + ext <= i) return;
+
+            const bool ok = (ext >= v4zip::ontology::MdlAdmissionPolicy::kMinExactHomologyLength) ||
+                (ext >= v4zip::ontology::MdlAdmissionPolicy::kMinShortLocalHomologyLength &&
+                 dist < v4zip::ontology::MdlAdmissionPolicy::kShortLocalDistanceCap);
+            if (!ok) return;
+
+            const std::int32_t gain = v4zip::ontology::MdlAdmissionPolicy::exact_homology_gain(
+                ext, static_cast<std::size_t>(std::min<std::uint64_t>(dist, 0x7FFFFFFFull)));
+            if (gain > best_gain) {
+                best_gain = gain;
+                best_match_start = tgt_local;
+                best_len = ext;
+                best_dist = dist;
+                best_flags = static_cast<std::uint8_t>(rel);
+            }
+        };
+
+        if (founder_tbl16 && !founder_tbl16->empty()) {
+            const auto& fbucket = (*founder_tbl16)[h & (kFounderBuckets - 1u)];
+            for (const auto& slot : fbucket.s) {
+                if (slot.end_tr != 0u && slot.word == w32) {
+                    evaluate_anchor(static_cast<std::uint64_t>(slot.end_tr >> 2u), slot.end_tr & 3u);
+                }
+            }
+        }
+
+        if (best_gain < 256) {
+            const auto& lbucket = local_tbl16[h & (kLocalBuckets - 1u)];
+            for (const auto& slot : lbucket.s) {
+                if (slot.end_tr != 0u && slot.word == w32) {
+                    evaluate_anchor(page_offset + static_cast<std::uint64_t>(slot.end_tr >> 2u), slot.end_tr & 3u);
+                }
+            }
+        }
+
+        if (best_len > 0) {
+            flush_lits(best_match_start);
+            tokens.push_back(static_cast<std::uint8_t>(1u + best_flags));
+            v4zip::detail::varint(tokens, best_dist);
+            v4zip::detail::varint(tokens, best_len);
+
+            const std::size_t match_end = best_match_start + best_len;
+            for (std::size_t j = i; j < match_end; ++j) {
+                if (j > i) {
+                    w16 = ((w16 << 2u) | (dna[j] & 3u)) & mask16;
+                }
+                if (((j + 1u) & 3u) == 0u || j == i) {
+                    const auto lc = v4zip::canonical_word(w16, K16);
+                    const std::uint32_t lw32 = static_cast<std::uint32_t>(lc.word);
+                    local_tbl16[mix32(lw32) & (kLocalBuckets - 1u)].push(
+                        lw32, static_cast<std::uint32_t>(((j + 1u) << 2u) | lc.transform));
+                }
+            }
+            i = match_end;
+            lit_start = i;
+            continue;
+        }
+
+        local_tbl16[h & (kLocalBuckets - 1u)].push(
+            w32, static_cast<std::uint32_t>(((i + 1u) << 2u) | c16.transform));
+        ++i;
+    }
+
+    flush_lits(n);
+
+    v4zip::Bytes enc_lits;
+    if (literals.empty()) {
+        v4zip::detail::RangeEncoder empty_lit_enc;
+        enc_lits = empty_lit_enc.finish();
+    } else {
+        std::lock_guard<std::mutex> lock(g_predictor_mutex);
+        v4zip::detail::PredictorV3 literal_model(v4zip::detail::DnaStrategy::coding_large);
+        v4zip::detail::RangeEncoder lit_enc;
+        for (std::size_t j = 0; j < literals.size(); ++j) {
+            lit_enc.put(literals[j], literal_model.predict(literals, j));
+            literal_model.observe(literals[j], j);
+        }
+        enc_lits = lit_enc.finish();
+    }
+    const v4zip::Bytes enc_toks = v4zip::detail::pack(tokens);
+
+    v4zip::Bytes out;
+    out.reserve(1u + 64u + enc_toks.size() + enc_lits.size());
+    out.push_back(kOntologicalStrategyTag);
+    v4zip::detail::varint(out, 0);
+    v4zip::detail::varint(out, literals.size());
+    v4zip::detail::varint(out, tokens.size());
+    v4zip::detail::varint(out, enc_toks.size());
+    v4zip::detail::varint(out, 0);
+    v4zip::detail::varint(out, 0);
+    v4zip::detail::varint(out, 0);
+    out.insert(out.end(), enc_toks.begin(), enc_toks.end());
+    out.insert(out.end(), enc_lits.begin(), enc_lits.end());
+    return out;
+}
+
+std::uint32_t compute_header_crc(v4zip::Bytes& header) {
+    v4zip::detail::put(header, 40, 0, 4);
+    return v4zip::detail::crc32(header.data(), kHeaderSize);
+}
+
+v4zip::Bytes encode_compact_format5_frame(
+    const v4zip::Bytes& input,
+    bool fastq,
+    bool fasta_continuation,
+    const FrozenFounderStore* founder_store,
+    const std::vector<CompactBucket>* founder_tbl16,
+    v4zip::Bytes* out_founder_dna) {
+    auto raw = decompose_compact(input, fastq, fasta_continuation);
+    if (out_founder_dna) {
+        *out_founder_dna = raw.data[kDnaStream];
+    }
+
+    std::array<v4zip::Bytes, kStreamCount> encoded;
+    std::array<unsigned, kStreamCount> methods{};
+
+    encoded[kDnaStream] = encode_compact_dna(raw.data[kDnaStream], founder_store, founder_tbl16);
+    methods[kDnaStream] = 0u;
+
+    encoded[kQualityStream] = v4zip::detail::pack(raw.data[kQualityStream]);
+    methods[kQualityStream] = 1u;
+    if (fastq && !raw.data[kQualityStream].empty()) {
+        auto q4 = v4zip::fastq::ActiveQualityCodec::encode(
+            raw.data[kQualityStream],
+            raw.quality_boundaries,
+            raw.quality_ambig_mask,
+            raw.data[kDnaStream]);
+        if (!q4.empty() && q4.size() < encoded[kQualityStream].size()) {
+            encoded[kQualityStream] = std::move(q4);
+            methods[kQualityStream] = 4u;
+        }
+    }
+
+    for (std::size_t k = 0; k < 2; ++k) {
+        const auto s_idx = k == 0 ? kIdentifierStream : kSeparatorStream;
+        const auto& rec_lens = k == 0 ? raw.identifiers : raw.separators;
+        encoded[s_idx] = v4zip::detail::pack(raw.data[s_idx]);
+        methods[s_idx] = 1u;
+        if (!raw.data[s_idx].empty()) {
+            const auto tokens = v4zip::detail::encode_identifiers(raw.data[s_idx], rec_lens);
+            const auto packed = v4zip::detail::pack(tokens);
+            v4zip::Bytes m2(8);
+            v4zip::detail::put(m2, 0, tokens.size(), 8);
+            m2.insert(m2.end(), packed.begin(), packed.end());
+            if (m2.size() < encoded[s_idx].size()) {
+                encoded[s_idx] = std::move(m2);
+                methods[s_idx] = 2u;
+            }
+            auto m4 = v4zip::fastq::HeaderOntologyCodec::encode(raw.data[s_idx], rec_lens);
+            if (m4.size() < encoded[s_idx].size()) {
+                encoded[s_idx] = std::move(m4);
+                methods[s_idx] = 4u;
+            }
+        }
+    }
+
+    encoded[kStructureStream] = v4zip::detail::pack(raw.data[kStructureStream]);
+    methods[kStructureStream] = 1u;
+    if (!raw.data[kStructureStream].empty()) {
+        auto s_m4 = v4zip::fastq::ColumnarStructureCodec::encode(raw.data[kStructureStream]);
+        if (s_m4.size() < encoded[kStructureStream].size()) {
+            encoded[kStructureStream] = std::move(s_m4);
+            methods[kStructureStream] = 4u;
+        }
+    }
+
+    for (auto s_idx : {kCaseStream, kAmbiguityStream, kTerminatorStream}) {
+        encoded[s_idx] = v4zip::detail::pack(raw.data[s_idx]);
+        methods[s_idx] = 1u;
+    }
+
+    v4zip::Bytes result(kHeaderSize);
+    std::copy(kMagic.begin(), kMagic.end(), result.begin());
+    v4zip::detail::put(result, 8, 5, 4);
+    v4zip::detail::put(result, 12, fastq ? 1 : 0, 4);
+    v4zip::detail::put(result, 16, input.size(), 8);
+    v4zip::detail::put(result, 24, raw.data[kDnaStream].size(), 8);
+    v4zip::detail::put(result, 32, v4zip::detail::crc32(input), 4);
+    v4zip::detail::put(result, 36, kStreamCount, 4);
+    const unsigned frame_flags = (fasta_continuation ? 1u : 0u) | (founder_store ? 2u : 0u);
+    v4zip::detail::put(result, 44, frame_flags, 4);
+
+    for (std::size_t i = 0; i < kStreamCount; ++i) {
+        const auto at = 48 + 32 * i;
+        v4zip::detail::put(result, at, i + 1, 4);
+        v4zip::detail::put(result, at + 4, methods[i], 4);
+        v4zip::detail::put(result, at + 8, raw.data[i].size(), 8);
+        v4zip::detail::put(result, at + 16, encoded[i].size(), 8);
+        v4zip::detail::put(result, at + 24, v4zip::detail::crc32(encoded[i]), 4);
+    }
+    v4zip::detail::put(result, 40, compute_header_crc(result), 4);
+    for (const auto& stream : encoded) {
+        result.insert(result.end(), stream.begin(), stream.end());
+    }
+    return result;
+}
+
 }
 
 struct V4ZipFounderSession {
     FrozenFounderStore store;
-    std::unique_ptr<v4zip::ontology::PersistentHomologyContext> base_ctx;
+    std::vector<CompactBucket> founder_tbl16;
 };
 
 extern "C" {
@@ -198,12 +679,16 @@ int32_t v4zip_compress_frame(
         if (input_len > 0) {
             in_bytes.assign(input, input + input_len);
         }
-        const v4zip::Bytes frame = v4zip::compress_archive_frame(
-            in_bytes,
-            fastq != 0,
-            fasta_continuation != 0,
-            low_memory_mode != 0,
-            nullptr);
+        v4zip::Bytes frame;
+        {
+            std::lock_guard<std::mutex> lock(g_predictor_mutex);
+            frame = v4zip::compress_archive_frame(
+                in_bytes,
+                fastq != 0,
+                fasta_continuation != 0,
+                low_memory_mode != 0,
+                nullptr);
+        }
         return copy_to_buffer(frame, out, err_buf, err_buf_len);
     } catch (const std::bad_alloc& e) {
         write_error(err_buf, err_buf_len, e.what());
@@ -270,7 +755,11 @@ int32_t v4zip_decompress_frame(
         if (frame_len > 0) {
             in_bytes.assign(frame, frame + frame_len);
         }
-        const v4zip::Bytes restored = v4zip::decompress_archive_frame(in_bytes, max_output, nullptr);
+        v4zip::Bytes restored;
+        {
+            std::lock_guard<std::mutex> lock(g_predictor_mutex);
+            restored = v4zip::decompress_archive_frame(in_bytes, max_output, nullptr);
+        }
         return copy_to_buffer(restored, out, err_buf, err_buf_len);
     } catch (const std::bad_alloc& e) {
         write_error(err_buf, err_buf_len, e.what());
@@ -303,7 +792,11 @@ int32_t v4zip_decompress_archive(
         if (archive_len > 0) {
             in_bytes.assign(archive, archive + archive_len);
         }
-        const v4zip::Bytes restored = v4zip::decompress_archive(in_bytes, max_output);
+        v4zip::Bytes restored;
+        {
+            std::lock_guard<std::mutex> lock(g_predictor_mutex);
+            restored = v4zip::decompress_archive(in_bytes, max_output);
+        }
         return copy_to_buffer(restored, out, err_buf, err_buf_len);
     } catch (const std::bad_alloc& e) {
         write_error(err_buf, err_buf_len, e.what());
@@ -400,26 +893,41 @@ int32_t v4zip_founder_create(
     out_founder_frame->len = 0;
     try {
         auto session = std::make_unique<V4ZipFounderSession>();
-        auto scanner = v4zip::compute::MotifScannerFactory::create_default();
-        session->base_ctx = std::make_unique<v4zip::ontology::PersistentHomologyContext>(
-            session->store, std::move(scanner));
         v4zip::Bytes in_bytes;
         if (input_len > 0) {
             in_bytes.assign(founder_input, founder_input + input_len);
         }
-        (void)v4zip::compress_archive_frame(
+        v4zip::Bytes founder_dna;
+        const v4zip::Bytes frame = encode_compact_format5_frame(
             in_bytes,
             fastq != 0,
             false,
-            false,
-            session->base_ctx.get());
+            nullptr,
+            nullptr,
+            &founder_dna);
+
+        if (!founder_dna.empty()) {
+            session->store.append_bases(founder_dna.data(), founder_dna.size());
+        }
         session->store.freeze();
-        const v4zip::Bytes frame = v4zip::compress_archive_frame(
-            in_bytes,
-            fastq != 0,
-            false,
-            false,
-            nullptr);
+
+        constexpr unsigned K16 = v4zip::ontology::MdlAdmissionPolicy::kMotifLength;
+        if (founder_dna.size() >= K16) {
+            session->founder_tbl16.resize(kFounderBuckets);
+            const std::uint64_t mask16 = v4zip::word_mask(K16);
+            std::uint64_t w16 = 0;
+            for (std::size_t j = 0; j < founder_dna.size(); ++j) {
+                w16 = ((w16 << 2u) | (founder_dna[j] & 3u)) & mask16;
+                if (j + 1u >= K16 && (((j + 1u) & 3u) == 0u || j + 1u == K16)) {
+                    const auto c16 = v4zip::canonical_word(w16, K16);
+                    const std::uint32_t w32 = static_cast<std::uint32_t>(c16.word);
+                    const std::size_t idx = mix32(w32) & (kFounderBuckets - 1u);
+                    session->founder_tbl16[idx].push(
+                        w32, static_cast<std::uint32_t>(((j + 1u) << 2u) | c16.transform));
+                }
+            }
+        }
+
         const int32_t rc = copy_to_buffer(frame, out_founder_frame, err_buf, err_buf_len);
         if (rc != V4ZIP_OK) {
             return rc;
@@ -439,7 +947,7 @@ int32_t v4zip_founder_create(
 }
 
 int32_t v4zip_founder_compress_delta(
-    V4ZipFounderSession* session,
+    const V4ZipFounderSession* session,
     const uint8_t* delta_input,
     size_t input_len,
     uint8_t fastq,
@@ -448,24 +956,24 @@ int32_t v4zip_founder_compress_delta(
     char* err_buf,
     size_t err_buf_len) {
     clear_error(err_buf, err_buf_len);
-    if (!session || !session->base_ctx || !out_delta_frame || (delta_input == nullptr && input_len > 0)) {
+    if (!session || !out_delta_frame || (delta_input == nullptr && input_len > 0)) {
         write_error(err_buf, err_buf_len, "invalid argument to v4zip_founder_compress_delta");
         return V4ZIP_ERR_INVALID_ARG;
     }
     out_delta_frame->data = nullptr;
     out_delta_frame->len = 0;
     try {
-        v4zip::ontology::PersistentHomologyContext delta_ctx(*session->base_ctx);
         v4zip::Bytes in_bytes;
         if (input_len > 0) {
             in_bytes.assign(delta_input, delta_input + input_len);
         }
-        const v4zip::Bytes frame = v4zip::compress_archive_frame(
+        const v4zip::Bytes frame = encode_compact_format5_frame(
             in_bytes,
             fastq != 0,
             fasta_continuation != 0,
-            false,
-            &delta_ctx);
+            &session->store,
+            &session->founder_tbl16,
+            nullptr);
         return copy_to_buffer(frame, out_delta_frame, err_buf, err_buf_len);
     } catch (const std::bad_alloc& e) {
         write_error(err_buf, err_buf_len, e.what());
@@ -515,14 +1023,17 @@ int32_t v4zip_decompress_frame_with_founder(
         if (founder_len > 0) {
             founder_bytes.assign(founder_frame, founder_frame + founder_len);
         }
-        (void)v4zip::decompress_archive_frame(founder_bytes, founder_max, &store);
-        store.freeze();
-
         v4zip::Bytes target_bytes;
         if (target_len > 0) {
             target_bytes.assign(target_frame, target_frame + target_len);
         }
-        const v4zip::Bytes restored = v4zip::decompress_archive_frame(target_bytes, max_output, &store);
+        v4zip::Bytes restored;
+        {
+            std::lock_guard<std::mutex> lock(g_predictor_mutex);
+            (void)v4zip::decompress_archive_frame(founder_bytes, founder_max, &store);
+            store.freeze();
+            restored = v4zip::decompress_archive_frame(target_bytes, max_output, &store);
+        }
         return copy_to_buffer(restored, out, err_buf, err_buf_len);
     } catch (const std::bad_alloc& e) {
         write_error(err_buf, err_buf_len, e.what());

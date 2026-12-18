@@ -65,7 +65,7 @@ fn build_pool(threads: usize) -> Result<rayon::ThreadPool, StreamError> {
         .map_err(|e| StreamError::Codec(format!("failed to create thread pool: {e}")))
 }
 
-fn ontology_from_frame(frame: &[u8], orig_len: u64, crc: u32) -> OntologicalDeltaSummary {
+pub(crate) fn ontology_from_frame(frame: &[u8], orig_len: u64, crc: u32) -> OntologicalDeltaSummary {
     match v4zip_sys::extract_frame_ontology(frame) {
         Ok(info) => {
             let literals = info.literal_bases.min(info.dna_bases);
@@ -145,7 +145,7 @@ fn encode_founder_group(
     fastq: bool,
 ) -> Result<Vec<EncodedChunkResult>, StreamError> {
     let mut out = Vec::with_capacity(chunks.len());
-    let (mut founder_enc, founder_frame) =
+    let (founder_enc, founder_frame) =
         v4zip_sys::FounderEncoder::new(&chunks[0].bytes, fastq)?;
     let founder_crc = v4proto::crc32(&chunks[0].bytes);
     let founder_onto = ontology_from_frame(&founder_frame, chunks[0].bytes.len() as u64, founder_crc);
@@ -180,7 +180,7 @@ fn encode_founder_group(
     Ok(out)
 }
 
-fn aggregate_ontology(frames: &[FrameEntry]) -> OntologicalDeltaSummary {
+pub(crate) fn aggregate_ontology(frames: &[FrameEntry]) -> OntologicalDeltaSummary {
     let mut agg = OntologicalDeltaSummary::default();
     for frame in frames {
         if let Some(o) = &frame.ontology {
