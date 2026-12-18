@@ -1,13 +1,16 @@
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use v4agent::{
-    validate_ticket, AcpRouter, AgentErrorCode, ControlLimits, ControlPlane, McpServer,
+    current_unix_ms, validate_ticket, AcpRouter, AgentErrorCode, ControlLimits, ControlPlane,
+    McpServer,
 };
 use v4proto::agent::v1::{QueryRequest, SliceManifest, SlicePayloadFormat};
-use v4stream::{compress_stream, CompressOptions};
+use v4stream::{compress_stream, CompressOptions, CompressionProfile};
 
 struct TempDirGuard {
     path: PathBuf,
@@ -50,6 +53,7 @@ fn write_sample_archive(path: &PathBuf, records: usize, salt: &str) {
     let opts = CompressOptions {
         fastq: false,
         fast_mode: false,
+        profile: CompressionProfile::MaxCompression,
         threads: 2,
         frame_size_bytes: 1024,
         keyframe_interval: 3,
@@ -239,4 +243,112 @@ fn acp_handoff_ticket_determinism_and_typed_errors() {
     let missing_val: Value = serde_json::from_str(&missing_out).expect("missing json");
     assert_eq!(missing_val["status"], "error");
     assert_eq!(missing_val["error"]["code"], "ERR_ARCHIVE_NOT_FOUND");
+}
+
+#[test]
+fn mcp_stdio_binary_subprocess_end_to_end() {
+    let tmp = TempDirGuard::new("v4agent_mcp_stdio_subproc");
+    let path_a = tmp.path.join("a.v4z");
+    let path_b = tmp.path.join("b.v4z");
+    write_sample_archive(&path_a, 10, "A");
+    write_sample_archive(&path_b, 12, "B");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_v4agent"))
+        .arg("mcp-stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn v4agent mcp-stdio");
+
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let requests = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "inspect",
+                "arguments": { "archiveUri": path_a.to_string_lossy() }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "search_headers",
+                "arguments": {
+                    "archiveUri": path_a.to_string_lossy(),
+                    "tagFilters": [{"key": "gene", "value": "TP53"}]
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "ontological_diff",
+                "arguments": {
+                    "archiveA": path_a.to_string_lossy(),
+                    "archiveB": path_b.to_string_lossy()
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "issue_slice_ticket",
+                "arguments": {
+                    "archiveUri": path_a.to_string_lossy(),
+                    "tagFilters": [{"key": "gene", "value": "TP53"}],
+                    "preferredFormat": "DECODED_FASTA",
+                    "includeOntologyDiff": true
+                }
+            }
+        }),
+    ];
+    for req in &requests {
+        writeln!(stdin, "{req}").expect("write jsonrpc line");
+    }
+    stdin.flush().expect("flush stdin");
+    drop(stdin);
+
+    let stdout = child.stdout.take().expect("child stdout");
+    let lines: Vec<String> = BufReader::new(stdout)
+        .lines()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("read stdout lines");
+    let status = child.wait().expect("wait v4agent mcp-stdio");
+    assert!(status.success());
+    assert_eq!(lines.len(), 6);
+
+    for (idx, line) in lines.iter().enumerate() {
+        assert_no_raw_dna(line);
+        let val: Value = serde_json::from_str(line).expect("parse response line");
+        assert_eq!(val["id"], (idx + 1) as i64);
+        assert!(val.get("error").is_none());
+    }
+
+    let search_txt = serde_json::from_str::<Value>(&lines[3]).unwrap()["result"]["content"][0]
+        ["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let search_json: Value = serde_json::from_str(&search_txt).unwrap();
+    assert_eq!(search_json["matchedCount"], 5);
+
+    let manifest_txt = serde_json::from_str::<Value>(&lines[5]).unwrap()["result"]["content"][0]
+        ["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let manifest: SliceManifest = serde_json::from_str(&manifest_txt).unwrap();
+    let ticket = manifest.slice_ticket.expect("ticket issued via mcp-stdio");
+    assert!(validate_ticket(&ticket, current_unix_ms()).is_ok());
 }

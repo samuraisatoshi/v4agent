@@ -6,8 +6,8 @@ use v4proto::read_footer_from_archive;
 use v4stream::chunker::TransparentReader;
 use v4stream::{
     compress_paired_fastq, compress_stream, decompress_paired_fastq, decompress_stream,
-    ByteRangeSource, CompressOptions, FileRangeSource, HttpRangeSource, IndexedArchive,
-    StreamDecoder, StreamEncoder, StreamError,
+    ByteRangeSource, CompressOptions, CompressionProfile, FileRangeSource, HttpRangeSource,
+    IndexedArchive, StreamDecoder, StreamEncoder, StreamError,
 };
 
 fn parse_size_arg(raw: &str) -> Result<usize, StreamError> {
@@ -60,6 +60,7 @@ fn run_cli() -> Result<(), StreamError> {
     let mut r2_path = String::new();
     let mut accession_filter: Option<String> = None;
     let mut tag_filter: Option<(String, String)> = None;
+    let mut frame_filter: Vec<u32> = Vec::new();
     let mut opts = CompressOptions::default();
     let mut max_output = usize::MAX;
     let mut streaming_mode = false;
@@ -115,8 +116,38 @@ fn run_cli() -> Result<(), StreamError> {
                 })?;
                 tag_filter = Some((k.to_string(), v.to_string()));
             }
+            "--frame" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| StreamError::InvalidArgument("missing --frame value".to_string()))?;
+                let idx: u32 = v
+                    .parse()
+                    .map_err(|_| StreamError::InvalidArgument(format!("invalid frame: {v}")))?;
+                frame_filter.push(idx);
+            }
+            "--frames" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| StreamError::InvalidArgument("missing --frames value".to_string()))?;
+                for part in v.split(',').filter(|s| !s.is_empty()) {
+                    let idx: u32 = part
+                        .parse()
+                        .map_err(|_| StreamError::InvalidArgument(format!("invalid frame: {part}")))?;
+                    frame_filter.push(idx);
+                }
+            }
             "--fastq" => opts.fastq = true,
             "--fast" => opts.fast_mode = true,
+            "--profile" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    StreamError::InvalidArgument("missing --profile value".to_string())
+                })?;
+                let profile = CompressionProfile::parse(v)?;
+                opts = opts.with_profile(profile);
+            }
             "--streaming" => streaming_mode = true,
             "-t" | "--threads" => {
                 i += 1;
@@ -241,6 +272,7 @@ fn run_cli() -> Result<(), StreamError> {
                     is_slice,
                     accession_filter.as_deref(),
                     tag_filter.as_ref(),
+                    &frame_filter,
                     writer,
                 )?;
             } else {
@@ -250,6 +282,7 @@ fn run_cli() -> Result<(), StreamError> {
                     is_slice,
                     accession_filter.as_deref(),
                     tag_filter.as_ref(),
+                    &frame_filter,
                     writer,
                 )?;
             }
@@ -284,8 +317,33 @@ fn execute_query_or_slice<S: ByteRangeSource, W: Write>(
     is_slice: bool,
     accession_filter: Option<&str>,
     tag_filter: Option<&(String, String)>,
+    frame_filter: &[u32],
     mut writer: W,
 ) -> Result<(), StreamError> {
+    if !frame_filter.is_empty() {
+        if is_slice {
+            for payload in archive.extract_frames(frame_filter)? {
+                writer.write_all(&payload)?;
+            }
+        } else {
+            let matched: Vec<_> = frame_filter
+                .iter()
+                .filter_map(|&idx| {
+                    archive
+                        .footer()
+                        .frames
+                        .binary_search_by_key(&idx, |f| f.frame_index)
+                        .ok()
+                        .map(|pos| archive.footer().frames[pos].clone())
+                })
+                .collect();
+            let json = serde_json::to_string_pretty(&matched)
+                .map_err(|e| StreamError::Format(e.to_string()))?;
+            writeln!(writer, "{json}")?;
+        }
+        writer.flush()?;
+        return Ok(());
+    }
     let hits = if let Some(acc) = accession_filter {
         archive.query_by_accession(acc)
     } else if let Some((k, v)) = tag_filter {

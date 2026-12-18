@@ -13,6 +13,7 @@ pub struct RecordMeta {
     pub offset_in_frame: u64,
     pub record_bytes: u64,
     pub base_count: u64,
+    pub frame_span: u32,
     pub tags: Vec<(String, String)>,
 }
 
@@ -21,6 +22,8 @@ pub struct RecordChunk {
     pub bytes: Vec<u8>,
     pub records: Vec<RecordMeta>,
     pub total_bases: u64,
+    pub fasta_continuation: bool,
+    pub first_record_index: u32,
 }
 
 type ChainedReader<R> = Chain<Cursor<Vec<u8>>, R>;
@@ -152,61 +155,44 @@ pub fn chunk_records<R: Read>(
     let mut cur_bytes: Vec<u8> = Vec::new();
     let mut cur_records: Vec<RecordMeta> = Vec::new();
     let mut cur_bases = 0u64;
+    let mut cur_fasta_continuation = false;
+    let mut cur_first_record_index = 0u32;
     let mut next_record_index = 0u32;
+    let mut active_rec_loc: Option<(usize, usize)> = None;
+    let mut active_rec_id = 0u32;
 
     let flush_chunk = |chunks: &mut Vec<RecordChunk>,
                        cur_bytes: &mut Vec<u8>,
                        cur_records: &mut Vec<RecordMeta>,
-                       cur_bases: &mut u64| {
+                       cur_bases: &mut u64,
+                       cur_fasta_continuation: &mut bool,
+                       cur_first_record_index: &mut u32,
+                       active_rec_loc: &mut Option<(usize, usize)>| {
         if !cur_bytes.is_empty() {
+            if let Some((c_idx, r_idx)) = *active_rec_loc {
+                if c_idx == usize::MAX {
+                    *active_rec_loc = Some((chunks.len(), r_idx));
+                }
+            }
+            let chunk_first_rec = if *cur_fasta_continuation {
+                *cur_first_record_index
+            } else {
+                cur_records.first().map(|r| r.record_index).unwrap_or(*cur_first_record_index)
+            };
             chunks.push(RecordChunk {
                 bytes: std::mem::take(cur_bytes),
                 records: std::mem::take(cur_records),
                 total_bases: *cur_bases,
+                fasta_continuation: *cur_fasta_continuation,
+                first_record_index: chunk_first_rec,
             });
             *cur_bases = 0;
+            *cur_fasta_continuation = false;
+            *cur_first_record_index = 0;
         }
     };
 
     if !fastq {
-        let mut pending_rec_bytes: Vec<u8> = Vec::new();
-        let mut pending_header: Vec<u8> = Vec::new();
-        let mut pending_bases = 0u64;
-
-        let commit_fasta_record = |chunks: &mut Vec<RecordChunk>,
-                                   cur_bytes: &mut Vec<u8>,
-                                   cur_records: &mut Vec<RecordMeta>,
-                                   cur_bases: &mut u64,
-                                   next_record_index: &mut u32,
-                                   rec_bytes: &mut Vec<u8>,
-                                   header_bytes: &mut Vec<u8>,
-                                   rec_bases: &mut u64| {
-            if rec_bytes.is_empty() {
-                return;
-            }
-            if !cur_bytes.is_empty() && cur_bytes.len() + rec_bytes.len() > target_frame_bytes {
-                flush_chunk(chunks, cur_bytes, cur_records, cur_bases);
-            }
-            let (accession, header, tags) = parse_header_metadata(header_bytes);
-            let offset_in_frame = cur_bytes.len() as u64;
-            let record_len = rec_bytes.len() as u64;
-            cur_bytes.extend_from_slice(rec_bytes);
-            cur_records.push(RecordMeta {
-                record_index: *next_record_index,
-                accession,
-                header,
-                offset_in_frame,
-                record_bytes: record_len,
-                base_count: *rec_bases,
-                tags,
-            });
-            *cur_bases += *rec_bases;
-            *next_record_index += 1;
-            rec_bytes.clear();
-            header_bytes.clear();
-            *rec_bases = 0;
-        };
-
         let mut line = Vec::new();
         loop {
             line.clear();
@@ -218,39 +204,85 @@ pub fn chunk_records<R: Read>(
             total_original_bytes += line.len() as u64;
 
             if line.first() == Some(&b'>') {
-                commit_fasta_record(
-                    &mut chunks,
-                    &mut cur_bytes,
-                    &mut cur_records,
-                    &mut cur_bases,
-                    &mut next_record_index,
-                    &mut pending_rec_bytes,
-                    &mut pending_header,
-                    &mut pending_bases,
-                );
-                pending_header.extend_from_slice(&line);
-                pending_rec_bytes.extend_from_slice(&line);
+                active_rec_loc = None;
+                if !cur_bytes.is_empty() && cur_bytes.len() + line.len() > target_frame_bytes {
+                    flush_chunk(
+                        &mut chunks,
+                        &mut cur_bytes,
+                        &mut cur_records,
+                        &mut cur_bases,
+                        &mut cur_fasta_continuation,
+                        &mut cur_first_record_index,
+                        &mut active_rec_loc,
+                    );
+                }
+                if cur_bytes.is_empty() {
+                    cur_fasta_continuation = false;
+                    cur_first_record_index = next_record_index;
+                }
+                let (accession, header, tags) = parse_header_metadata(&line);
+                let offset_in_frame = cur_bytes.len() as u64;
+                let header_len = line.len() as u64;
+                cur_bytes.extend_from_slice(&line);
+                let r_pos = cur_records.len();
+                cur_records.push(RecordMeta {
+                    record_index: next_record_index,
+                    accession,
+                    header,
+                    offset_in_frame,
+                    record_bytes: header_len,
+                    base_count: 0,
+                    frame_span: 1,
+                    tags,
+                });
+                active_rec_loc = Some((usize::MAX, r_pos));
+                active_rec_id = next_record_index;
+                next_record_index += 1;
             } else {
-                if pending_header.is_empty() {
+                let Some(_) = active_rec_loc else {
                     return Err(StreamError::Format(
                         "FASTA stream must begin with '>' header".to_string(),
                     ));
+                };
+                if !cur_bytes.is_empty()
+                    && cur_bases > 0
+                    && cur_bytes.len() + line.len() > target_frame_bytes
+                {
+                    flush_chunk(
+                        &mut chunks,
+                        &mut cur_bytes,
+                        &mut cur_records,
+                        &mut cur_bases,
+                        &mut cur_fasta_continuation,
+                        &mut cur_first_record_index,
+                        &mut active_rec_loc,
+                    );
+                    cur_fasta_continuation = true;
+                    cur_first_record_index = active_rec_id;
+                    if let Some((c_idx, r_idx)) = active_rec_loc {
+                        let rec = if c_idx == usize::MAX {
+                            &mut cur_records[r_idx]
+                        } else {
+                            &mut chunks[c_idx].records[r_idx]
+                        };
+                        rec.frame_span = rec.frame_span.saturating_add(1);
+                    }
                 }
-                pending_bases += line_content(&line).len() as u64;
-                pending_rec_bytes.extend_from_slice(&line);
+                let seq_bases = line_content(&line).len() as u64;
+                let line_len = line.len() as u64;
+                cur_bytes.extend_from_slice(&line);
+                cur_bases += seq_bases;
+                if let Some((c_idx, r_idx)) = active_rec_loc {
+                    let rec = if c_idx == usize::MAX {
+                        &mut cur_records[r_idx]
+                    } else {
+                        &mut chunks[c_idx].records[r_idx]
+                    };
+                    rec.record_bytes += line_len;
+                    rec.base_count += seq_bases;
+                }
             }
         }
-
-        commit_fasta_record(
-            &mut chunks,
-            &mut cur_bytes,
-            &mut cur_records,
-            &mut cur_bases,
-            &mut next_record_index,
-            &mut pending_rec_bytes,
-            &mut pending_header,
-            &mut pending_bases,
-        );
     } else {
         let mut h_line = Vec::new();
         let mut s_line = Vec::new();
@@ -297,7 +329,15 @@ pub fn chunk_records<R: Read>(
             total_original_bytes += rec_len as u64;
 
             if !cur_bytes.is_empty() && cur_bytes.len() + rec_len > target_frame_bytes {
-                flush_chunk(&mut chunks, &mut cur_bytes, &mut cur_records, &mut cur_bases);
+                flush_chunk(
+                    &mut chunks,
+                    &mut cur_bytes,
+                    &mut cur_records,
+                    &mut cur_bases,
+                    &mut cur_fasta_continuation,
+                    &mut cur_first_record_index,
+                    &mut active_rec_loc,
+                );
             }
 
             let (accession, header, tags) = parse_header_metadata(&h_line);
@@ -315,6 +355,7 @@ pub fn chunk_records<R: Read>(
                 offset_in_frame,
                 record_bytes: rec_len as u64,
                 base_count: bases,
+                frame_span: 1,
                 tags,
             });
             cur_bases += bases;
@@ -322,7 +363,15 @@ pub fn chunk_records<R: Read>(
         }
     }
 
-    flush_chunk(&mut chunks, &mut cur_bytes, &mut cur_records, &mut cur_bases);
+    flush_chunk(
+        &mut chunks,
+        &mut cur_bytes,
+        &mut cur_records,
+        &mut cur_bases,
+        &mut cur_fasta_continuation,
+        &mut cur_first_record_index,
+        &mut active_rec_loc,
+    );
     let sha256 = hasher.finalize().to_vec();
     Ok((chunks, sha256, total_original_bytes))
 }

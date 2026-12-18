@@ -9,7 +9,8 @@ use rustls::{ClientConfig, RootCertStore, ServerConfig, ServerConnection, Stream
 use v4proto::container::v1::SequenceFormat;
 use v4stream::{
     compress_paired_fastq, compress_stream, decompress_paired_fastq, ByteRangeSource,
-    CompressOptions, HttpRangeSource, IndexedArchive, MemoryRangeSource, StreamError,
+    CompressOptions, CompressionProfile, HttpRangeSource, IndexedArchive, MemoryRangeSource,
+    StreamError,
 };
 
 struct RecordingSource {
@@ -63,6 +64,7 @@ fn footer_query_without_decompressing_dna() {
     let opts = CompressOptions {
         fastq: false,
         fast_mode: false,
+        profile: CompressionProfile::MaxCompression,
         threads: 2,
         frame_size_bytes: 4096,
         keyframe_interval: 4,
@@ -87,6 +89,7 @@ fn http_range_fetches_only_trailer_footer_founder_and_target() {
     let opts = CompressOptions {
         fastq: false,
         fast_mode: false,
+        profile: CompressionProfile::MaxCompression,
         threads: 2,
         frame_size_bytes: 4096,
         keyframe_interval: 4,
@@ -398,6 +401,7 @@ fn http_range_redirect_and_auth_header() {
     let opts = CompressOptions {
         fastq: false,
         fast_mode: false,
+        profile: CompressionProfile::MaxCompression,
         threads: 2,
         frame_size_bytes: 4096,
         keyframe_interval: 4,
@@ -450,6 +454,7 @@ fn https_tls_range_fetches_founder_and_target_end_to_end() {
     let opts = CompressOptions {
         fastq: false,
         fast_mode: false,
+        profile: CompressionProfile::MaxCompression,
         threads: 2,
         frame_size_bytes: 4096,
         keyframe_interval: 4,

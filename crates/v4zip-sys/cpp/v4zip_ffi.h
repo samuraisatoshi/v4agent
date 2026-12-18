@@ -19,6 +19,11 @@ enum {
     V4ZIP_MAX_ARCHIVE_HEADER_BYTES = 304
 };
 
+enum {
+    V4ZIP_PROFILE_MAX_COMPRESSION = 0,
+    V4ZIP_PROFILE_STREAM_OPTIMIZED = 1
+};
+
 typedef struct V4ZipBuffer {
     uint8_t* data;
     size_t len;
@@ -29,7 +34,7 @@ typedef struct V4ZipFrameHeaderInfo {
     uint8_t fastq;
     uint8_t fasta_continuation;
     uint8_t persistent_history;
-    uint8_t reserved;
+    uint8_t profile;
     uint64_t original_bytes;
     uint64_t compressed_frame_bytes;
 } V4ZipFrameHeaderInfo;
@@ -48,6 +53,7 @@ typedef struct V4ZipFrameOntologyInfo {
 } V4ZipFrameOntologyInfo;
 
 typedef struct V4ZipFounderSession V4ZipFounderSession;
+typedef struct V4ZipDecodedFounder V4ZipDecodedFounder;
 
 void v4zip_buffer_free(V4ZipBuffer* buf);
 
@@ -57,6 +63,17 @@ int32_t v4zip_compress_frame(
     uint8_t fastq,
     uint8_t fasta_continuation,
     uint8_t low_memory_mode,
+    V4ZipBuffer* out,
+    char* err_buf,
+    size_t err_buf_len);
+
+int32_t v4zip_compress_frame_with_profile(
+    const uint8_t* input,
+    size_t input_len,
+    uint8_t fastq,
+    uint8_t fasta_continuation,
+    uint8_t low_memory_mode,
+    uint8_t profile,
     V4ZipBuffer* out,
     char* err_buf,
     size_t err_buf_len);
@@ -100,6 +117,16 @@ int32_t v4zip_founder_create(
     char* err_buf,
     size_t err_buf_len);
 
+int32_t v4zip_founder_create_with_profile(
+    const uint8_t* founder_input,
+    size_t input_len,
+    uint8_t fastq,
+    uint8_t profile,
+    V4ZipFounderSession** out_session,
+    V4ZipBuffer* out_founder_frame,
+    char* err_buf,
+    size_t err_buf_len);
+
 int32_t v4zip_founder_compress_delta(
     const V4ZipFounderSession* session,
     const uint8_t* delta_input,
@@ -121,6 +148,26 @@ int32_t v4zip_decompress_frame_with_founder(
     V4ZipBuffer* out,
     char* err_buf,
     size_t err_buf_len);
+
+int32_t v4zip_founder_decode(
+    const uint8_t* founder_frame,
+    size_t founder_len,
+    size_t max_output,
+    V4ZipDecodedFounder** out_founder,
+    V4ZipBuffer* out_bytes,
+    char* err_buf,
+    size_t err_buf_len);
+
+int32_t v4zip_decompress_delta_with_decoded_founder(
+    const V4ZipDecodedFounder* founder,
+    const uint8_t* target_frame,
+    size_t target_len,
+    size_t max_output,
+    V4ZipBuffer* out,
+    char* err_buf,
+    size_t err_buf_len);
+
+void v4zip_decoded_founder_free(V4ZipDecodedFounder* founder);
 
 #ifdef __cplusplus
 }

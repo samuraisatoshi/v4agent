@@ -12,7 +12,7 @@ use v4agent::{
 };
 use v4proto::agent::v1::{QueryRequest, SlicePayloadFormat, TagFilter};
 use v4proto::{encode_manifest_protojson, verify_slice_chunk};
-use v4stream::{compress_stream, decompress_stream, CompressOptions};
+use v4stream::{compress_stream, decompress_stream, CompressOptions, CompressionProfile};
 
 fn peak_rss_mb() -> f64 {
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
@@ -60,6 +60,7 @@ async fn run_benchmark(size_mb: usize, fast_only: bool) -> Result<(), Box<dyn st
         let v5_opts = CompressOptions {
             fastq: false,
             fast_mode: false,
+            profile: CompressionProfile::MaxCompression,
             threads: 4,
             frame_size_bytes: 256 * 1024,
             keyframe_interval: 8,
@@ -89,6 +90,7 @@ async fn run_benchmark(size_mb: usize, fast_only: bool) -> Result<(), Box<dyn st
     let fast_opts = CompressOptions {
         fastq: false,
         fast_mode: true,
+        profile: CompressionProfile::MaxCompression,
         threads: 4,
         frame_size_bytes: 512 * 1024,
         keyframe_interval: 1,

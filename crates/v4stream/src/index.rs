@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use v4proto::container::v1::{FrameEntry, FrameKind, RecordIndexEntry, V4FooterIndex};
 use v4proto::{
@@ -11,6 +11,8 @@ use v4proto::{
 
 use crate::error::StreamError;
 use crate::fast::decompress_fast_frame;
+
+const MAX_CACHED_DECODED_FOUNDERS: usize = 32;
 
 pub trait ByteRangeSource {
     fn total_len(&self) -> Result<u64, StreamError>;
@@ -96,6 +98,7 @@ pub struct IndexedArchive<S: ByteRangeSource> {
     source: S,
     trailer: FooterTrailer,
     footer: V4FooterIndex,
+    decoded_founders: Mutex<BTreeMap<u32, Arc<v4zip_sys::DecodedFounder>>>,
 }
 
 impl<S: ByteRangeSource> IndexedArchive<S> {
@@ -121,6 +124,7 @@ impl<S: ByteRangeSource> IndexedArchive<S> {
             source,
             trailer,
             footer,
+            decoded_founders: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -182,6 +186,91 @@ impl<S: ByteRangeSource> IndexedArchive<S> {
             .map_err(|_| StreamError::NotFound(format!("record {record_index} not found")))
     }
 
+    fn get_or_decode_founder(&self, f_idx: u32) -> Result<Arc<v4zip_sys::DecodedFounder>, StreamError> {
+        {
+            let guard = self
+                .decoded_founders
+                .lock()
+                .map_err(|_| StreamError::Codec("decoded founder cache poisoned".to_string()))?;
+            if let Some(cached) = guard.get(&f_idx) {
+                return Ok(Arc::clone(cached));
+            }
+        }
+        let f_entry = self.find_frame(f_idx)?;
+        let f_bytes = self
+            .source
+            .read_range(f_entry.byte_offset, f_entry.compressed_bytes)?;
+        let f_max_out = usize::try_from(f_entry.original_bytes)
+            .map_err(|_| StreamError::Format("founder original_bytes overflow".to_string()))?;
+        let (decoded_founder, _) = v4zip_sys::DecodedFounder::decode(&f_bytes, f_max_out)?;
+        let arc = Arc::new(decoded_founder);
+        let mut guard = self
+            .decoded_founders
+            .lock()
+            .map_err(|_| StreamError::Codec("decoded founder cache poisoned".to_string()))?;
+        if guard.len() >= MAX_CACHED_DECODED_FOUNDERS {
+            if let Some(&first_key) = guard.keys().next() {
+                guard.remove(&first_key);
+            }
+        }
+        guard.insert(f_idx, Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    fn decode_frame_with_founder_cache(
+        &self,
+        frame_idx: u32,
+        _raw_founders: &mut BTreeMap<u32, Vec<u8>>,
+    ) -> Result<Vec<u8>, StreamError> {
+        let frame_entry = self.find_frame(frame_idx)?;
+        let target_bytes = self
+            .source
+            .read_range(frame_entry.byte_offset, frame_entry.compressed_bytes)?;
+        let max_out = usize::try_from(frame_entry.original_bytes)
+            .map_err(|_| StreamError::Format("frame original_bytes overflow".to_string()))?;
+
+        if frame_entry.kind == FrameKind::StreamOptimized as i32 {
+            v4zip_sys::decompress_frame(&target_bytes, max_out).map_err(StreamError::from)
+        } else if frame_entry.kind == FrameKind::FastZstd as i32 {
+            decompress_fast_frame(&target_bytes, max_out)
+        } else if frame_entry.has_founder {
+            let founder = self.get_or_decode_founder(frame_entry.founder_frame_index)?;
+            founder
+                .decompress_delta(&target_bytes, max_out)
+                .map_err(StreamError::from)
+        } else if frame_entry.kind == FrameKind::FounderKeyframe as i32 {
+            let (decoded_founder, restored) =
+                v4zip_sys::DecodedFounder::decode(&target_bytes, max_out)?;
+            let mut guard = self
+                .decoded_founders
+                .lock()
+                .map_err(|_| StreamError::Codec("decoded founder cache poisoned".to_string()))?;
+            if guard.len() >= MAX_CACHED_DECODED_FOUNDERS {
+                if let Some(&first_key) = guard.keys().next() {
+                    guard.remove(&first_key);
+                }
+            }
+            guard.insert(frame_idx, Arc::new(decoded_founder));
+            Ok(restored)
+        } else {
+            v4zip_sys::decompress_frame(&target_bytes, max_out).map_err(StreamError::from)
+        }
+    }
+
+    pub fn extract_frame(&self, frame_index: u32) -> Result<Vec<u8>, StreamError> {
+        let mut raw_founders: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        self.decode_frame_with_founder_cache(frame_index, &mut raw_founders)
+    }
+
+    pub fn extract_frames(&self, frame_indices: &[u32]) -> Result<Vec<Vec<u8>>, StreamError> {
+        let mut raw_founders: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        let mut out = Vec::with_capacity(frame_indices.len());
+        for &frame_idx in frame_indices {
+            out.push(self.decode_frame_with_founder_cache(frame_idx, &mut raw_founders)?);
+        }
+        Ok(out)
+    }
+
     pub fn extract_record(&self, record_index: u32) -> Result<Vec<u8>, StreamError> {
         self.extract_records(&[record_index])
     }
@@ -199,30 +288,8 @@ impl<S: ByteRangeSource> IndexedArchive<S> {
             for delta_idx in 0..span {
                 let frame_idx = rec.first_frame_index + delta_idx;
                 if !decoded_frames.contains_key(&frame_idx) {
-                    let frame_entry = self.find_frame(frame_idx)?;
-                    let target_bytes = self
-                        .source
-                        .read_range(frame_entry.byte_offset, frame_entry.compressed_bytes)?;
-                    let max_out = usize::try_from(frame_entry.original_bytes).map_err(|_| {
-                        StreamError::Format("frame original_bytes overflow".to_string())
-                    })?;
-
-                    let decoded = if frame_entry.kind == FrameKind::FastZstd as i32 {
-                        decompress_fast_frame(&target_bytes, max_out)?
-                    } else if frame_entry.has_founder {
-                        let f_idx = frame_entry.founder_frame_index;
-                        if !raw_founders.contains_key(&f_idx) {
-                            let f_entry = self.find_frame(f_idx)?;
-                            let f_bytes = self
-                                .source
-                                .read_range(f_entry.byte_offset, f_entry.compressed_bytes)?;
-                            raw_founders.insert(f_idx, f_bytes);
-                        }
-                        let f_bytes = raw_founders.get(&f_idx).unwrap();
-                        v4zip_sys::decompress_frame_with_founder(f_bytes, &target_bytes, max_out)?
-                    } else {
-                        v4zip_sys::decompress_frame(&target_bytes, max_out)?
-                    };
+                    let decoded =
+                        self.decode_frame_with_founder_cache(frame_idx, &mut raw_founders)?;
                     decoded_frames.insert(frame_idx, decoded);
                 }
 

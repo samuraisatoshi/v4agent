@@ -14,7 +14,7 @@ use v4agent::{
 };
 use v4proto::agent::v1::{QueryRequest, SliceChunk, SliceManifest, SlicePayloadFormat, TagFilter};
 use v4proto::verify_slice_chunk;
-use v4stream::{compress_stream, decompress_stream, CompressOptions};
+use v4stream::{compress_stream, decompress_stream, CompressOptions, CompressionProfile};
 
 struct TempDirGuard {
     path: PathBuf,
@@ -69,6 +69,7 @@ async fn stage2_grpc_binary_streaming_and_ticket_security() {
     let opts = CompressOptions {
         fastq: false,
         fast_mode: false,
+        profile: CompressionProfile::MaxCompression,
         threads: 4,
         frame_size_bytes: 128 * 1024,
         keyframe_interval: 4,
@@ -224,6 +225,7 @@ async fn connectrpc_stage1_and_binary_stage2_stream() {
     let opts = CompressOptions {
         fastq: false,
         fast_mode: false,
+        profile: CompressionProfile::MaxCompression,
         threads: 2,
         frame_size_bytes: 16 * 1024,
         keyframe_interval: 4,
@@ -389,6 +391,7 @@ async fn unified_http_gateway_health_mcp_acp_and_stage2_stream() {
     let opts = CompressOptions {
         fastq: false,
         fast_mode: false,
+        profile: CompressionProfile::MaxCompression,
         threads: 2,
         frame_size_bytes: 8 * 1024,
         keyframe_interval: 4,

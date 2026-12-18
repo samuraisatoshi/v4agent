@@ -11,7 +11,7 @@ use v4proto::{
 };
 
 use crate::chunker::{line_content, parse_header_metadata, RecordMeta};
-use crate::engine::{aggregate_ontology, ontology_from_frame, CompressOptions};
+use crate::engine::{aggregate_ontology, ontology_from_frame, CompressOptions, CompressionProfile};
 use crate::error::StreamError;
 use crate::fast::{
     compress_fast_frame, decompress_fast_frame, inspect_fast_frame_header, FAST_HEADER_BYTES,
@@ -31,13 +31,14 @@ pub struct StreamEncoder {
     hasher: Sha256,
     total_original_bytes: u64,
     line_buf: Vec<u8>,
-    pending_rec_bytes: Vec<u8>,
-    pending_header: Vec<u8>,
-    pending_bases: u64,
     fastq_lines: Vec<Vec<u8>>,
     cur_bytes: Vec<u8>,
     cur_records: Vec<RecordMeta>,
     cur_bases: u64,
+    cur_fasta_continuation: bool,
+    cur_first_record_index: u32,
+    cur_record_count: u32,
+    active_fasta_record_pos: Option<usize>,
     next_record_index: u32,
     active_founder: Option<ActiveFounder>,
     frame_entries: Vec<FrameEntry>,
@@ -61,13 +62,14 @@ impl StreamEncoder {
             hasher: Sha256::new(),
             total_original_bytes: 0,
             line_buf: Vec::new(),
-            pending_rec_bytes: Vec::new(),
-            pending_header: Vec::new(),
-            pending_bases: 0,
             fastq_lines: Vec::with_capacity(4),
             cur_bytes: Vec::new(),
             cur_records: Vec::new(),
             cur_bases: 0,
+            cur_fasta_continuation: false,
+            cur_first_record_index: 0,
+            cur_record_count: 0,
+            active_fasta_record_pos: None,
             next_record_index: 0,
             active_founder: None,
             frame_entries: Vec::new(),
@@ -87,14 +89,35 @@ impl StreamEncoder {
         let chunk_bytes = std::mem::take(&mut self.cur_bytes);
         let chunk_records = std::mem::take(&mut self.cur_records);
         let chunk_bases = self.cur_bases;
+        let chunk_cont = self.cur_fasta_continuation;
+        let chunk_first_rec = if chunk_cont {
+            self.cur_first_record_index
+        } else {
+            chunk_records
+                .first()
+                .map(|r| r.record_index)
+                .unwrap_or(self.cur_first_record_index)
+        };
+        let chunk_rec_count = if self.opts.fastq {
+            chunk_records.len() as u32
+        } else {
+            self.cur_record_count
+        };
         self.cur_bases = 0;
+        self.cur_fasta_continuation = false;
+        self.cur_first_record_index = 0;
+        self.cur_record_count = 0;
 
         let idx = self.frame_entries.len() as u32;
         let orig_len = chunk_bytes.len() as u64;
         let crc = v4proto::crc32(&chunk_bytes);
 
+        let sys_profile = match self.opts.profile {
+            CompressionProfile::MaxCompression => v4zip_sys::CompressionProfile::MaxCompression,
+            CompressionProfile::StreamOptimized => v4zip_sys::CompressionProfile::StreamOptimized,
+        };
         let (frame_bytes, frame_version, kind, has_founder, founder_frame_index, dna_bases, onto) =
-            if self.opts.fast_mode {
+            if self.opts.fast_mode && self.opts.profile == CompressionProfile::MaxCompression {
                 let frame = compress_fast_frame(&chunk_bytes, self.opts.fastq)?;
                 let onto = OntologicalDeltaSummary {
                     total_bases: chunk_bases,
@@ -112,13 +135,24 @@ impl StreamEncoder {
                     onto,
                 )
             } else if self.opts.keyframe_interval <= 1 {
-                let frame = v4zip_sys::compress_frame(&chunk_bytes, self.opts.fastq, false, false)?;
+                let frame = v4zip_sys::compress_frame_with_profile(
+                    &chunk_bytes,
+                    self.opts.fastq,
+                    chunk_cont,
+                    false,
+                    sys_profile,
+                )?;
                 let onto = ontology_from_frame(&frame, orig_len, crc);
                 let total_bases = onto.total_bases;
+                let kind = if self.opts.profile == CompressionProfile::StreamOptimized {
+                    FrameKind::StreamOptimized
+                } else {
+                    FrameKind::Independent
+                };
                 (
                     frame,
                     5u32,
-                    FrameKind::Independent,
+                    kind,
                     false,
                     0u32,
                     total_bases,
@@ -131,8 +165,11 @@ impl StreamEncoder {
                 };
                 if need_new_founder {
                     self.active_founder = None;
-                    let (encoder, frame) =
-                        v4zip_sys::FounderEncoder::new(&chunk_bytes, self.opts.fastq)?;
+                    let (encoder, frame) = v4zip_sys::FounderEncoder::new_with_profile(
+                        &chunk_bytes,
+                        self.opts.fastq,
+                        sys_profile,
+                    )?;
                     let onto = ontology_from_frame(&frame, orig_len, crc);
                     let total_bases = onto.total_bases;
                     self.active_founder = Some(ActiveFounder {
@@ -151,7 +188,9 @@ impl StreamEncoder {
                     )
                 } else {
                     let af = self.active_founder.as_mut().unwrap();
-                    let frame = af.encoder.compress_delta(&chunk_bytes, self.opts.fastq, false)?;
+                    let frame = af
+                        .encoder
+                        .compress_delta(&chunk_bytes, self.opts.fastq, chunk_cont)?;
                     af.deltas_emitted += 1;
                     let founder_idx = af.frame_index;
                     let onto = ontology_from_frame(&frame, orig_len, crc);
@@ -171,9 +210,6 @@ impl StreamEncoder {
         let compressed_bytes = frame_bytes.len() as u64;
         self.out_queue.extend_from_slice(&frame_bytes);
 
-        let first_record_index = chunk_records.first().map(|r| r.record_index).unwrap_or(0);
-        let record_count = chunk_records.len() as u32;
-
         self.frame_entries.push(FrameEntry {
             frame_index: idx,
             byte_offset: self.byte_offset,
@@ -185,9 +221,9 @@ impl StreamEncoder {
             kind: kind as i32,
             has_founder,
             founder_frame_index,
-            fasta_continuation: false,
-            first_record_index,
-            record_count,
+            fasta_continuation: chunk_cont,
+            first_record_index: chunk_first_rec,
+            record_count: chunk_rec_count,
             ontology: Some(onto),
         });
 
@@ -203,7 +239,7 @@ impl StreamEncoder {
                 accession: rec.accession,
                 header: rec.header,
                 first_frame_index: idx,
-                frame_span: 1,
+                frame_span: rec.frame_span,
                 offset_in_first_frame: rec.offset_in_frame,
                 record_bytes: rec.record_bytes,
                 base_count: rec.base_count,
@@ -217,50 +253,68 @@ impl StreamEncoder {
         Ok(())
     }
 
-    fn commit_fasta_record(&mut self) -> Result<(), StreamError> {
-        if self.pending_rec_bytes.is_empty() {
-            return Ok(());
-        }
-        if !self.cur_bytes.is_empty()
-            && self.cur_bytes.len() + self.pending_rec_bytes.len() > self.opts.frame_size_bytes
-        {
-            self.emit_chunk()?;
-        }
-        let (accession, header, tags) = parse_header_metadata(&self.pending_header);
-        let offset_in_frame = self.cur_bytes.len() as u64;
-        let record_len = self.pending_rec_bytes.len() as u64;
-        self.cur_bytes.extend_from_slice(&self.pending_rec_bytes);
-        self.cur_records.push(RecordMeta {
-            record_index: self.next_record_index,
-            accession,
-            header,
-            offset_in_frame,
-            record_bytes: record_len,
-            base_count: self.pending_bases,
-            tags,
-        });
-        self.cur_bases += self.pending_bases;
-        self.next_record_index += 1;
-        self.pending_rec_bytes.clear();
-        self.pending_header.clear();
-        self.pending_bases = 0;
-        Ok(())
-    }
-
     fn process_line(&mut self, line: &[u8]) -> Result<(), StreamError> {
         if !self.opts.fastq {
             if line.first() == Some(&b'>') {
-                self.commit_fasta_record()?;
-                self.pending_header.extend_from_slice(line);
-                self.pending_rec_bytes.extend_from_slice(line);
+                self.active_fasta_record_pos = None;
+                if !self.cur_bytes.is_empty()
+                    && self.cur_bytes.len() + line.len() > self.opts.frame_size_bytes
+                {
+                    self.emit_chunk()?;
+                }
+                if self.cur_bytes.is_empty() {
+                    self.cur_fasta_continuation = false;
+                    self.cur_first_record_index = self.next_record_index;
+                }
+                let (accession, header, tags) = parse_header_metadata(line);
+                let offset_in_frame = self.cur_bytes.len() as u64;
+                let header_len = line.len() as u64;
+                self.cur_bytes.extend_from_slice(line);
+                let rec_idx = self.next_record_index;
+                for (k, v) in &tags {
+                    self.tag_map
+                        .entry((k.clone(), v.clone()))
+                        .or_default()
+                        .push(rec_idx);
+                }
+                let pos = self.record_entries.len();
+                self.record_entries.push(RecordIndexEntry {
+                    record_index: rec_idx,
+                    accession,
+                    header,
+                    first_frame_index: self.frame_entries.len() as u32,
+                    frame_span: 1,
+                    offset_in_first_frame: offset_in_frame,
+                    record_bytes: header_len,
+                    base_count: 0,
+                    mate_pair_group: 0,
+                    mate_role: 0,
+                });
+                self.active_fasta_record_pos = Some(pos);
+                self.cur_record_count += 1;
+                self.next_record_index += 1;
             } else {
-                if self.pending_header.is_empty() {
+                let Some(pos) = self.active_fasta_record_pos else {
                     return Err(StreamError::Format(
                         "FASTA stream must begin with '>' header".to_string(),
                     ));
+                };
+                if !self.cur_bytes.is_empty()
+                    && self.cur_bases > 0
+                    && self.cur_bytes.len() + line.len() > self.opts.frame_size_bytes
+                {
+                    self.emit_chunk()?;
+                    self.cur_fasta_continuation = true;
+                    self.cur_first_record_index = self.record_entries[pos].record_index;
+                    self.record_entries[pos].frame_span =
+                        self.record_entries[pos].frame_span.saturating_add(1);
                 }
-                self.pending_bases += line_content(line).len() as u64;
-                self.pending_rec_bytes.extend_from_slice(line);
+                let seq_bases = line_content(line).len() as u64;
+                let line_len = line.len() as u64;
+                self.cur_bytes.extend_from_slice(line);
+                self.cur_bases += seq_bases;
+                self.record_entries[pos].record_bytes += line_len;
+                self.record_entries[pos].base_count += seq_bases;
             }
             return Ok(());
         }
@@ -301,6 +355,10 @@ impl StreamEncoder {
                 {
                     self.emit_chunk()?;
                 }
+                if self.cur_bytes.is_empty() {
+                    self.cur_fasta_continuation = false;
+                    self.cur_first_record_index = self.next_record_index;
+                }
                 let (accession, header, tags) = parse_header_metadata(&h_line);
                 let offset_in_frame = self.cur_bytes.len() as u64;
                 self.cur_bytes.extend_from_slice(&h_line);
@@ -316,9 +374,11 @@ impl StreamEncoder {
                     offset_in_frame,
                     record_bytes: rec_len as u64,
                     base_count: bases,
+                    frame_span: 1,
                     tags,
                 });
                 self.cur_bases += bases;
+                self.cur_record_count += 1;
                 self.next_record_index += 1;
             }
             _ => unreachable!(),
@@ -368,13 +428,10 @@ impl StreamEncoder {
             let tail = std::mem::take(&mut self.line_buf);
             self.process_line(&tail)?;
         }
-        if self.opts.fastq {
-            if !self.fastq_lines.is_empty() {
-                return Err(StreamError::Format("truncated FASTQ record".to_string()));
-            }
-        } else {
-            self.commit_fasta_record()?;
+        if self.opts.fastq && !self.fastq_lines.is_empty() {
+            return Err(StreamError::Format("truncated FASTQ record".to_string()));
         }
+        self.active_fasta_record_pos = None;
         self.emit_chunk()?;
         self.active_founder = None;
 

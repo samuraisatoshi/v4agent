@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use v4proto::agent::v1::{
     ByteRange, QueryRequest, RecordHit, SliceManifest, SlicePayloadFormat, SliceTicket, TagFilter,
 };
-use v4proto::container::v1::{OntologicalDeltaSummary, SequenceFormat, V4FooterIndex};
+use v4proto::container::v1::{FrameKind, OntologicalDeltaSummary, SequenceFormat, V4FooterIndex};
 use v4proto::{canonicalize_manifest, canonicalize_ticket, encode_manifest_protojson};
 use v4stream::{FileRangeSource, HttpRangeSource, IndexedArchive, StreamError};
 
@@ -36,6 +36,7 @@ impl Default for ControlLimits {
 pub struct InspectReport {
     pub archive_uri: String,
     pub sequence_format: String,
+    pub compression_profile: String,
     pub total_original_bytes: u64,
     pub total_compressed_frame_bytes: u64,
     pub total_dna_bases: u64,
@@ -145,6 +146,33 @@ fn sequence_format_name(code: i32) -> &'static str {
     }
 }
 
+fn compression_profile_name(footer: &V4FooterIndex) -> &'static str {
+    let mut has_max = false;
+    let mut has_stream_opt = false;
+    let mut has_fast = false;
+    for f in &footer.frames {
+        let is_strategy_6 = f.ontology.as_ref().is_some_and(|o| o.dna_strategy == 6);
+        match FrameKind::try_from(f.kind) {
+            Ok(FrameKind::StreamOptimized) => has_stream_opt = true,
+            Ok(FrameKind::FastZstd) => has_fast = true,
+            Ok(FrameKind::Independent | FrameKind::FounderKeyframe | FrameKind::Delta1hop) => {
+                if is_strategy_6 {
+                    has_stream_opt = true;
+                } else {
+                    has_max = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    match (has_max, has_stream_opt, has_fast) {
+        (true, false, false) | (false, false, false) => "max-compression",
+        (false, true, false) => "stream-optimized",
+        (false, false, true) => "fast-zstd",
+        _ => "mixed",
+    }
+}
+
 fn transition_ratio(o: &OntologicalDeltaSummary) -> f64 {
     let total = o.transition_count + o.transversion_count;
     if total == 0 {
@@ -241,6 +269,7 @@ impl ControlPlane {
         let report = InspectReport {
             archive_uri: archive_uri.to_string(),
             sequence_format: sequence_format_name(footer.sequence_format).to_string(),
+            compression_profile: compression_profile_name(&footer).to_string(),
             total_original_bytes: footer.total_original_bytes,
             total_compressed_frame_bytes: footer.total_compressed_frame_bytes,
             total_dna_bases: footer.total_dna_bases,

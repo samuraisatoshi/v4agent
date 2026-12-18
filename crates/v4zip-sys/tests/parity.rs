@@ -266,4 +266,79 @@ fn one_hop_founder_and_multi_deltas() {
     let out_2 = v4zip_sys::decompress_frame_with_founder(&founder_frame, &frame_2, delta_2.len())
         .expect("decode delta 2 with founder");
     assert_eq!(out_2, delta_2);
+
+    let (decoded_founder, df_out) =
+        v4zip_sys::DecodedFounder::decode(&founder_frame, founder_data.len())
+            .expect("decode founder cache");
+    assert_eq!(df_out, founder_data);
+    assert_eq!(
+        decoded_founder
+            .decompress_delta(&frame_1, delta_1.len())
+            .expect("cached delta 1"),
+        delta_1
+    );
+    assert_eq!(
+        decoded_founder
+            .decompress_delta(&frame_2, delta_2.len())
+            .expect("cached delta 2"),
+        delta_2
+    );
+}
+
+#[test]
+fn native_stream_optimized_profile_and_cached_founder() {
+    let founder_data = build_synthetic_fasta(20 * 1024);
+    let delta_data = build_synthetic_fasta(16 * 1024);
+
+    let indep = v4zip_sys::compress_frame_with_profile(
+        &founder_data,
+        false,
+        false,
+        false,
+        v4zip_sys::CompressionProfile::StreamOptimized,
+    )
+    .expect("compress stream opt indep");
+    let hdr = v4zip_sys::inspect_frame_header(&indep).expect("inspect stream opt");
+    assert_eq!(hdr.version, 5);
+    assert_eq!(hdr.profile, v4zip_sys::CompressionProfile::StreamOptimized);
+    let onto = v4zip_sys::extract_frame_ontology(&indep).expect("extract stream opt onto");
+    assert_eq!(onto.dna_strategy, 6);
+    assert_eq!(
+        v4zip_sys::decompress_frame(&indep, founder_data.len()).expect("decode stream opt indep"),
+        founder_data
+    );
+
+    let (enc, f_frame) = v4zip_sys::FounderEncoder::new_with_profile(
+        &founder_data,
+        false,
+        v4zip_sys::CompressionProfile::StreamOptimized,
+    )
+    .expect("stream opt founder");
+    let d_frame = enc
+        .compress_delta(&delta_data, false, false)
+        .expect("stream opt delta");
+    let (df, df_out) =
+        v4zip_sys::DecodedFounder::decode(&f_frame, founder_data.len()).expect("decode founder");
+    assert_eq!(df_out, founder_data);
+    assert_eq!(
+        df.decompress_delta(&d_frame, delta_data.len()).expect("decode cached delta"),
+        delta_data
+    );
+
+    let fq = build_synthetic_fastq(16 * 1024);
+    let fq_frame = v4zip_sys::compress_frame_with_profile(
+        &fq,
+        true,
+        false,
+        false,
+        v4zip_sys::CompressionProfile::StreamOptimized,
+    )
+    .expect("stream opt fastq");
+    let fq_hdr = v4zip_sys::inspect_frame_header(&fq_frame).expect("inspect fastq");
+    assert!(fq_hdr.fastq);
+    assert_eq!(fq_hdr.profile, v4zip_sys::CompressionProfile::StreamOptimized);
+    assert_eq!(
+        v4zip_sys::decompress_frame(&fq_frame, fq.len()).expect("decode stream opt fastq"),
+        fq
+    );
 }

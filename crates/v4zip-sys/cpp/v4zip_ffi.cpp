@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -30,7 +31,25 @@ constexpr std::array<std::uint8_t, 8> kMagic{'V', '4', 'Z', 'I', 'P', 'N', 'E', 
 constexpr std::uint8_t kOntologicalStrategyTag = 5u;
 constexpr std::size_t kFounderBuckets = std::size_t{1} << 16;
 constexpr std::size_t kLocalBuckets = std::size_t{1} << 14;
-std::mutex g_predictor_mutex;
+constexpr std::size_t kMaxConcurrentPredictors = 6;
+std::mutex g_predictor_slot_mutex;
+std::condition_variable g_predictor_slot_cv;
+std::size_t g_active_predictors = 0;
+
+struct PredictorSlotGuard {
+    PredictorSlotGuard() {
+        std::unique_lock<std::mutex> lock(g_predictor_slot_mutex);
+        g_predictor_slot_cv.wait(lock, [] { return g_active_predictors < kMaxConcurrentPredictors; });
+        ++g_active_predictors;
+    }
+    ~PredictorSlotGuard() {
+        {
+            std::lock_guard<std::mutex> lock(g_predictor_slot_mutex);
+            --g_active_predictors;
+        }
+        g_predictor_slot_cv.notify_one();
+    }
+};
 
 enum CompactStream : std::size_t {
     kDnaStream = 0,
@@ -513,7 +532,7 @@ v4zip::Bytes encode_compact_dna(
         v4zip::detail::RangeEncoder empty_lit_enc;
         enc_lits = empty_lit_enc.finish();
     } else {
-        std::lock_guard<std::mutex> lock(g_predictor_mutex);
+        PredictorSlotGuard predictor_slot;
         v4zip::detail::PredictorV3 literal_model(v4zip::detail::DnaStrategy::coding_large);
         v4zip::detail::RangeEncoder lit_enc;
         for (std::size_t j = 0; j < literals.size(); ++j) {
@@ -643,8 +662,14 @@ v4zip::Bytes encode_compact_format5_frame(
 }
 
 struct V4ZipFounderSession {
+    uint8_t profile = V4ZIP_PROFILE_MAX_COMPRESSION;
     FrozenFounderStore store;
     std::vector<CompactBucket> founder_tbl16;
+    std::unique_ptr<v4zip::FounderEncodingSession> stream_opt_session;
+};
+
+struct V4ZipDecodedFounder {
+    v4zip::DecodedFounderStore store;
 };
 
 extern "C" {
@@ -658,18 +683,20 @@ void v4zip_buffer_free(V4ZipBuffer* buf) {
     buf->len = 0;
 }
 
-int32_t v4zip_compress_frame(
+int32_t v4zip_compress_frame_with_profile(
     const uint8_t* input,
     size_t input_len,
     uint8_t fastq,
     uint8_t fasta_continuation,
     uint8_t low_memory_mode,
+    uint8_t profile,
     V4ZipBuffer* out,
     char* err_buf,
     size_t err_buf_len) {
     clear_error(err_buf, err_buf_len);
-    if (!out || (input == nullptr && input_len > 0)) {
-        write_error(err_buf, err_buf_len, "invalid argument to v4zip_compress_frame");
+    if (!out || (input == nullptr && input_len > 0) ||
+        (profile != V4ZIP_PROFILE_MAX_COMPRESSION && profile != V4ZIP_PROFILE_STREAM_OPTIMIZED)) {
+        write_error(err_buf, err_buf_len, "invalid argument to v4zip_compress_frame_with_profile");
         return V4ZIP_ERR_INVALID_ARG;
     }
     out->data = nullptr;
@@ -680,14 +707,23 @@ int32_t v4zip_compress_frame(
             in_bytes.assign(input, input + input_len);
         }
         v4zip::Bytes frame;
-        {
-            std::lock_guard<std::mutex> lock(g_predictor_mutex);
+        if (profile == V4ZIP_PROFILE_STREAM_OPTIMIZED) {
             frame = v4zip::compress_archive_frame(
                 in_bytes,
                 fastq != 0,
                 fasta_continuation != 0,
                 low_memory_mode != 0,
-                nullptr);
+                nullptr,
+                v4zip::CompressionProfile::StreamOptimized);
+        } else {
+            PredictorSlotGuard predictor_slot;
+            frame = v4zip::compress_archive_frame(
+                in_bytes,
+                fastq != 0,
+                fasta_continuation != 0,
+                low_memory_mode != 0,
+                nullptr,
+                v4zip::CompressionProfile::MaxCompression);
         }
         return copy_to_buffer(frame, out, err_buf, err_buf_len);
     } catch (const std::bad_alloc& e) {
@@ -700,6 +736,27 @@ int32_t v4zip_compress_frame(
         write_error(err_buf, err_buf_len, "unknown C++ exception");
         return V4ZIP_ERR_UNKNOWN;
     }
+}
+
+int32_t v4zip_compress_frame(
+    const uint8_t* input,
+    size_t input_len,
+    uint8_t fastq,
+    uint8_t fasta_continuation,
+    uint8_t low_memory_mode,
+    V4ZipBuffer* out,
+    char* err_buf,
+    size_t err_buf_len) {
+    return v4zip_compress_frame_with_profile(
+        input,
+        input_len,
+        fastq,
+        fasta_continuation,
+        low_memory_mode,
+        V4ZIP_PROFILE_MAX_COMPRESSION,
+        out,
+        err_buf,
+        err_buf_len);
 }
 
 int32_t v4zip_inspect_frame_header(
@@ -720,7 +777,9 @@ int32_t v4zip_inspect_frame_header(
         out->fastq = info.fastq ? 1 : 0;
         out->fasta_continuation = info.fasta_continuation ? 1 : 0;
         out->persistent_history = info.persistent_history ? 1 : 0;
-        out->reserved = 0;
+        out->profile = (info.profile == v4zip::CompressionProfile::StreamOptimized)
+            ? V4ZIP_PROFILE_STREAM_OPTIMIZED
+            : V4ZIP_PROFILE_MAX_COMPRESSION;
         out->original_bytes = info.original_bytes;
         out->compressed_frame_bytes = info.compressed_frame_bytes;
         return V4ZIP_OK;
@@ -751,13 +810,16 @@ int32_t v4zip_decompress_frame(
     out->data = nullptr;
     out->len = 0;
     try {
+        const auto hdr = v4zip::inspect_archive_frame_header(frame, frame_len);
         v4zip::Bytes in_bytes;
         if (frame_len > 0) {
             in_bytes.assign(frame, frame + frame_len);
         }
         v4zip::Bytes restored;
-        {
-            std::lock_guard<std::mutex> lock(g_predictor_mutex);
+        if (hdr.profile == v4zip::CompressionProfile::StreamOptimized) {
+            restored = v4zip::decompress_archive_frame(in_bytes, max_output, nullptr);
+        } else {
+            PredictorSlotGuard predictor_slot;
             restored = v4zip::decompress_archive_frame(in_bytes, max_output, nullptr);
         }
         return copy_to_buffer(restored, out, err_buf, err_buf_len);
@@ -794,7 +856,7 @@ int32_t v4zip_decompress_archive(
         }
         v4zip::Bytes restored;
         {
-            std::lock_guard<std::mutex> lock(g_predictor_mutex);
+            PredictorSlotGuard predictor_slot;
             restored = v4zip::decompress_archive(in_bytes, max_output);
         }
         return copy_to_buffer(restored, out, err_buf, err_buf_len);
@@ -859,9 +921,97 @@ int32_t v4zip_extract_frame_ontology(
                     out->dict_entries = static_cast<uint32_t>(dict_size);
                     out->literal_bases = static_cast<uint64_t>(lit_count);
                     out->snp_count = static_cast<uint64_t>(snp_total_count);
+                } else if (strategy == 6) {
+                    out->literal_bases = out->dna_bases;
                 }
             }
         }
+        return V4ZIP_OK;
+    } catch (const std::bad_alloc& e) {
+        write_error(err_buf, err_buf_len, e.what());
+        return V4ZIP_ERR_BAD_ALLOC;
+    } catch (const std::exception& e) {
+        write_error(err_buf, err_buf_len, e.what());
+        return V4ZIP_ERR_RUNTIME;
+    } catch (...) {
+        write_error(err_buf, err_buf_len, "unknown C++ exception");
+        return V4ZIP_ERR_UNKNOWN;
+    }
+}
+
+int32_t v4zip_founder_create_with_profile(
+    const uint8_t* founder_input,
+    size_t input_len,
+    uint8_t fastq,
+    uint8_t profile,
+    V4ZipFounderSession** out_session,
+    V4ZipBuffer* out_founder_frame,
+    char* err_buf,
+    size_t err_buf_len) {
+    clear_error(err_buf, err_buf_len);
+    if (!out_session || !out_founder_frame || (founder_input == nullptr && input_len > 0) ||
+        (profile != V4ZIP_PROFILE_MAX_COMPRESSION && profile != V4ZIP_PROFILE_STREAM_OPTIMIZED)) {
+        write_error(err_buf, err_buf_len, "invalid argument to v4zip_founder_create_with_profile");
+        return V4ZIP_ERR_INVALID_ARG;
+    }
+    *out_session = nullptr;
+    out_founder_frame->data = nullptr;
+    out_founder_frame->len = 0;
+    try {
+        auto session = std::make_unique<V4ZipFounderSession>();
+        session->profile = profile;
+        v4zip::Bytes in_bytes;
+        if (input_len > 0) {
+            in_bytes.assign(founder_input, founder_input + input_len);
+        }
+        const bool is_cont = (!fastq && !in_bytes.empty() && in_bytes[0] != '>');
+        v4zip::Bytes frame;
+
+        if (profile == V4ZIP_PROFILE_STREAM_OPTIMIZED) {
+            session->stream_opt_session = std::make_unique<v4zip::FounderEncodingSession>(
+                in_bytes,
+                fastq != 0,
+                is_cont,
+                v4zip::CompressionProfile::StreamOptimized);
+            frame = session->stream_opt_session->founder_frame();
+        } else {
+            v4zip::Bytes founder_dna;
+            frame = encode_compact_format5_frame(
+                in_bytes,
+                fastq != 0,
+                is_cont,
+                nullptr,
+                nullptr,
+                &founder_dna);
+
+            if (!founder_dna.empty()) {
+                session->store.append_bases(founder_dna.data(), founder_dna.size());
+            }
+            session->store.freeze();
+
+            constexpr unsigned K16 = v4zip::ontology::MdlAdmissionPolicy::kMotifLength;
+            if (founder_dna.size() >= K16) {
+                session->founder_tbl16.resize(kFounderBuckets);
+                const std::uint64_t mask16 = v4zip::word_mask(K16);
+                std::uint64_t w16 = 0;
+                for (std::size_t j = 0; j < founder_dna.size(); ++j) {
+                    w16 = ((w16 << 2u) | (founder_dna[j] & 3u)) & mask16;
+                    if (j + 1u >= K16 && (((j + 1u) & 3u) == 0u || j + 1u == K16)) {
+                        const auto c16 = v4zip::canonical_word(w16, K16);
+                        const std::uint32_t w32 = static_cast<std::uint32_t>(c16.word);
+                        const std::size_t idx = mix32(w32) & (kFounderBuckets - 1u);
+                        session->founder_tbl16[idx].push(
+                            w32, static_cast<std::uint32_t>(((j + 1u) << 2u) | c16.transform));
+                    }
+                }
+            }
+        }
+
+        const int32_t rc = copy_to_buffer(frame, out_founder_frame, err_buf, err_buf_len);
+        if (rc != V4ZIP_OK) {
+            return rc;
+        }
+        *out_session = session.release();
         return V4ZIP_OK;
     } catch (const std::bad_alloc& e) {
         write_error(err_buf, err_buf_len, e.what());
@@ -883,67 +1033,15 @@ int32_t v4zip_founder_create(
     V4ZipBuffer* out_founder_frame,
     char* err_buf,
     size_t err_buf_len) {
-    clear_error(err_buf, err_buf_len);
-    if (!out_session || !out_founder_frame || (founder_input == nullptr && input_len > 0)) {
-        write_error(err_buf, err_buf_len, "invalid argument to v4zip_founder_create");
-        return V4ZIP_ERR_INVALID_ARG;
-    }
-    *out_session = nullptr;
-    out_founder_frame->data = nullptr;
-    out_founder_frame->len = 0;
-    try {
-        auto session = std::make_unique<V4ZipFounderSession>();
-        v4zip::Bytes in_bytes;
-        if (input_len > 0) {
-            in_bytes.assign(founder_input, founder_input + input_len);
-        }
-        v4zip::Bytes founder_dna;
-        const v4zip::Bytes frame = encode_compact_format5_frame(
-            in_bytes,
-            fastq != 0,
-            false,
-            nullptr,
-            nullptr,
-            &founder_dna);
-
-        if (!founder_dna.empty()) {
-            session->store.append_bases(founder_dna.data(), founder_dna.size());
-        }
-        session->store.freeze();
-
-        constexpr unsigned K16 = v4zip::ontology::MdlAdmissionPolicy::kMotifLength;
-        if (founder_dna.size() >= K16) {
-            session->founder_tbl16.resize(kFounderBuckets);
-            const std::uint64_t mask16 = v4zip::word_mask(K16);
-            std::uint64_t w16 = 0;
-            for (std::size_t j = 0; j < founder_dna.size(); ++j) {
-                w16 = ((w16 << 2u) | (founder_dna[j] & 3u)) & mask16;
-                if (j + 1u >= K16 && (((j + 1u) & 3u) == 0u || j + 1u == K16)) {
-                    const auto c16 = v4zip::canonical_word(w16, K16);
-                    const std::uint32_t w32 = static_cast<std::uint32_t>(c16.word);
-                    const std::size_t idx = mix32(w32) & (kFounderBuckets - 1u);
-                    session->founder_tbl16[idx].push(
-                        w32, static_cast<std::uint32_t>(((j + 1u) << 2u) | c16.transform));
-                }
-            }
-        }
-
-        const int32_t rc = copy_to_buffer(frame, out_founder_frame, err_buf, err_buf_len);
-        if (rc != V4ZIP_OK) {
-            return rc;
-        }
-        *out_session = session.release();
-        return V4ZIP_OK;
-    } catch (const std::bad_alloc& e) {
-        write_error(err_buf, err_buf_len, e.what());
-        return V4ZIP_ERR_BAD_ALLOC;
-    } catch (const std::exception& e) {
-        write_error(err_buf, err_buf_len, e.what());
-        return V4ZIP_ERR_RUNTIME;
-    } catch (...) {
-        write_error(err_buf, err_buf_len, "unknown C++ exception");
-        return V4ZIP_ERR_UNKNOWN;
-    }
+    return v4zip_founder_create_with_profile(
+        founder_input,
+        input_len,
+        fastq,
+        V4ZIP_PROFILE_MAX_COMPRESSION,
+        out_session,
+        out_founder_frame,
+        err_buf,
+        err_buf_len);
 }
 
 int32_t v4zip_founder_compress_delta(
@@ -967,13 +1065,22 @@ int32_t v4zip_founder_compress_delta(
         if (input_len > 0) {
             in_bytes.assign(delta_input, delta_input + input_len);
         }
-        const v4zip::Bytes frame = encode_compact_format5_frame(
-            in_bytes,
-            fastq != 0,
-            fasta_continuation != 0,
-            &session->store,
-            &session->founder_tbl16,
-            nullptr);
+        v4zip::Bytes frame;
+        if (session->profile == V4ZIP_PROFILE_STREAM_OPTIMIZED && session->stream_opt_session) {
+            frame = session->stream_opt_session->compress_delta_frame(
+                in_bytes,
+                fastq != 0,
+                fasta_continuation != 0,
+                false);
+        } else {
+            frame = encode_compact_format5_frame(
+                in_bytes,
+                fastq != 0,
+                fasta_continuation != 0,
+                &session->store,
+                &session->founder_tbl16,
+                nullptr);
+        }
         return copy_to_buffer(frame, out_delta_frame, err_buf, err_buf_len);
     } catch (const std::bad_alloc& e) {
         write_error(err_buf, err_buf_len, e.what());
@@ -1029,7 +1136,7 @@ int32_t v4zip_decompress_frame_with_founder(
         }
         v4zip::Bytes restored;
         {
-            std::lock_guard<std::mutex> lock(g_predictor_mutex);
+            PredictorSlotGuard predictor_slot;
             (void)v4zip::decompress_archive_frame(founder_bytes, founder_max, &store);
             store.freeze();
             restored = v4zip::decompress_archive_frame(target_bytes, max_output, &store);
@@ -1045,6 +1152,104 @@ int32_t v4zip_decompress_frame_with_founder(
         write_error(err_buf, err_buf_len, "unknown C++ exception");
         return V4ZIP_ERR_UNKNOWN;
     }
+}
+
+int32_t v4zip_founder_decode(
+    const uint8_t* founder_frame,
+    size_t founder_len,
+    size_t max_output,
+    V4ZipDecodedFounder** out_founder,
+    V4ZipBuffer* out_bytes,
+    char* err_buf,
+    size_t err_buf_len) {
+    clear_error(err_buf, err_buf_len);
+    if (!out_founder || (founder_frame == nullptr && founder_len > 0)) {
+        write_error(err_buf, err_buf_len, "invalid argument to v4zip_founder_decode");
+        return V4ZIP_ERR_INVALID_ARG;
+    }
+    *out_founder = nullptr;
+    if (out_bytes) {
+        out_bytes->data = nullptr;
+        out_bytes->len = 0;
+    }
+    try {
+        auto founder = std::make_unique<V4ZipDecodedFounder>();
+        const auto hdr = v4zip::inspect_archive_frame_header(founder_frame, founder_len);
+        v4zip::Bytes founder_bytes;
+        if (founder_len > 0) {
+            founder_bytes.assign(founder_frame, founder_frame + founder_len);
+        }
+        v4zip::Bytes restored;
+        if (hdr.profile == v4zip::CompressionProfile::StreamOptimized) {
+            restored = v4zip::decompress_archive_frame(founder_bytes, max_output, &founder->store);
+        } else {
+            PredictorSlotGuard predictor_slot;
+            restored = v4zip::decompress_archive_frame(founder_bytes, max_output, &founder->store);
+        }
+        founder->store.freeze();
+        if (out_bytes) {
+            const int32_t rc = copy_to_buffer(restored, out_bytes, err_buf, err_buf_len);
+            if (rc != V4ZIP_OK) {
+                return rc;
+            }
+        }
+        *out_founder = founder.release();
+        return V4ZIP_OK;
+    } catch (const std::bad_alloc& e) {
+        write_error(err_buf, err_buf_len, e.what());
+        return V4ZIP_ERR_BAD_ALLOC;
+    } catch (const std::exception& e) {
+        write_error(err_buf, err_buf_len, e.what());
+        return V4ZIP_ERR_RUNTIME;
+    } catch (...) {
+        write_error(err_buf, err_buf_len, "unknown C++ exception");
+        return V4ZIP_ERR_UNKNOWN;
+    }
+}
+
+int32_t v4zip_decompress_delta_with_decoded_founder(
+    const V4ZipDecodedFounder* founder,
+    const uint8_t* target_frame,
+    size_t target_len,
+    size_t max_output,
+    V4ZipBuffer* out,
+    char* err_buf,
+    size_t err_buf_len) {
+    clear_error(err_buf, err_buf_len);
+    if (!founder || !out || (target_frame == nullptr && target_len > 0)) {
+        write_error(err_buf, err_buf_len, "invalid argument to v4zip_decompress_delta_with_decoded_founder");
+        return V4ZIP_ERR_INVALID_ARG;
+    }
+    out->data = nullptr;
+    out->len = 0;
+    try {
+        const auto hdr = v4zip::inspect_archive_frame_header(target_frame, target_len);
+        v4zip::Bytes target_bytes;
+        if (target_len > 0) {
+            target_bytes.assign(target_frame, target_frame + target_len);
+        }
+        v4zip::Bytes restored;
+        if (hdr.profile == v4zip::CompressionProfile::StreamOptimized) {
+            restored = v4zip::decompress_archive_frame_with_founder(target_bytes, max_output, founder->store);
+        } else {
+            PredictorSlotGuard predictor_slot;
+            restored = v4zip::decompress_archive_frame_with_founder(target_bytes, max_output, founder->store);
+        }
+        return copy_to_buffer(restored, out, err_buf, err_buf_len);
+    } catch (const std::bad_alloc& e) {
+        write_error(err_buf, err_buf_len, e.what());
+        return V4ZIP_ERR_BAD_ALLOC;
+    } catch (const std::exception& e) {
+        write_error(err_buf, err_buf_len, e.what());
+        return V4ZIP_ERR_RUNTIME;
+    } catch (...) {
+        write_error(err_buf, err_buf_len, "unknown C++ exception");
+        return V4ZIP_ERR_UNKNOWN;
+    }
+}
+
+void v4zip_decoded_founder_free(V4ZipDecodedFounder* founder) {
+    delete founder;
 }
 
 }

@@ -18,6 +18,8 @@ static void test_fasta_end_to_end(void) {
     v4stream_options_t opts;
     opts.fastq = 0;
     opts.fast_mode = 0;
+    opts.profile = V4STREAM_PROFILE_MAX_COMPRESSION;
+    opts.reserved = 0;
     opts.threads = 2;
     opts.frame_size_bytes = 64;
     opts.keyframe_interval = 2;
@@ -84,6 +86,8 @@ static void test_fastq_fast_and_errors(void) {
     v4stream_options_t opts;
     opts.fastq = 1;
     opts.fast_mode = 1;
+    opts.profile = V4STREAM_PROFILE_MAX_COMPRESSION;
+    opts.reserved = 0;
     opts.threads = 2;
     opts.frame_size_bytes = 64;
     opts.keyframe_interval = 1;
@@ -134,6 +138,8 @@ static void test_incremental_chunked_streaming(void) {
     v4stream_options_t opts;
     opts.fastq = 0;
     opts.fast_mode = 0;
+    opts.profile = V4STREAM_PROFILE_MAX_COMPRESSION;
+    opts.reserved = 0;
     opts.threads = 2;
     opts.frame_size_bytes = 512;
     opts.keyframe_interval = 4;
@@ -218,11 +224,58 @@ static void test_incremental_chunked_streaming(void) {
     free(fasta);
 }
 
+static void test_stream_optimized_profile_and_frame_read(void) {
+    const char* fasta =
+        ">CHR_S [gene=TP53]\n"
+        "ACGTacgtNNNNTTTTCCCCAAAAGGGGacgtACGT\n"
+        ">CHR_T [gene=EGFR]\n"
+        "GGGGAAAACCCCttttACGTACGTACGTACGTACGT\n";
+    const size_t fasta_len = strlen(fasta);
+
+    v4stream_options_t opts;
+    opts.fastq = 0;
+    opts.fast_mode = 0;
+    opts.profile = V4STREAM_PROFILE_STREAM_OPTIMIZED;
+    opts.reserved = 0;
+    opts.threads = 2;
+    opts.frame_size_bytes = 64;
+    opts.keyframe_interval = 4;
+
+    v4stream_enc_t* enc = NULL;
+    assert(v4stream_encoder_new(&opts, &enc) == V4STREAM_OK);
+    assert(v4stream_encoder_push(enc, (const uint8_t*)fasta, fasta_len) == V4STREAM_OK);
+    v4stream_buffer_t archive = {NULL, 0};
+    assert(v4stream_encoder_finish(enc, &archive) == V4STREAM_OK);
+    v4stream_encoder_free(enc);
+
+    v4stream_dec_t* dec = NULL;
+    assert(v4stream_decoder_new(2, fasta_len + 1024, &dec) == V4STREAM_OK);
+    assert(v4stream_decoder_push(dec, archive.data, archive.len) == V4STREAM_OK);
+    v4stream_buffer_t restored = {NULL, 0};
+    assert(v4stream_decoder_pull(dec, &restored) == V4STREAM_OK);
+    assert(restored.len == fasta_len);
+    assert(memcmp(restored.data, fasta, fasta_len) == 0);
+    v4stream_buffer_free(&restored);
+    v4stream_decoder_free(dec);
+
+    v4stream_index_t* idx = NULL;
+    assert(v4stream_index_open_buffer(archive.data, archive.len, &idx) == V4STREAM_OK);
+    v4stream_buffer_t frame0 = {NULL, 0};
+    assert(v4stream_frame_read(idx, 0, &frame0) == V4STREAM_OK);
+    assert(frame0.len > 0);
+    assert(memcmp(frame0.data, ">CHR_S", 6) == 0);
+    v4stream_buffer_free(&frame0);
+    assert(v4stream_frame_read(idx, 9999, &frame0) == V4STREAM_ERR_NOT_FOUND);
+    v4stream_index_free(idx);
+    v4stream_buffer_free(&archive);
+}
+
 int main(void) {
-    assert(v4stream_abi_version() == 2);
+    assert(v4stream_abi_version() == 3);
     test_fasta_end_to_end();
     test_fastq_fast_and_errors();
     test_incremental_chunked_streaming();
+    test_stream_optimized_profile_and_frame_read();
     printf("c99_test passed\n");
     return 0;
 }

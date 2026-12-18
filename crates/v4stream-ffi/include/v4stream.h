@@ -17,6 +17,11 @@ enum {
     V4STREAM_ERR_PANIC = -5
 };
 
+enum {
+    V4STREAM_PROFILE_MAX_COMPRESSION = 0,
+    V4STREAM_PROFILE_STREAM_OPTIMIZED = 1
+};
+
 typedef struct v4stream_buffer_t {
     uint8_t* data;
     size_t len;
@@ -25,6 +30,8 @@ typedef struct v4stream_buffer_t {
 typedef struct v4stream_options_t {
     uint8_t fastq;
     uint8_t fast_mode;
+    uint8_t profile;
+    uint8_t reserved;
     uint32_t threads;
     uint32_t frame_size_bytes;
     uint32_t keyframe_interval;
@@ -93,6 +100,11 @@ int32_t v4stream_slice_read(
     const v4stream_index_t* idx,
     uint32_t record_index,
     v4stream_buffer_t* out_record);
+
+int32_t v4stream_frame_read(
+    const v4stream_index_t* idx,
+    uint32_t frame_index,
+    v4stream_buffer_t* out_frame);
 
 void v4stream_index_free(v4stream_index_t* idx);
 

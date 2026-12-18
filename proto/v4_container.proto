@@ -15,6 +15,7 @@ enum FrameKind {
   FRAME_KIND_FOUNDER_KEYFRAME = 2;
   FRAME_KIND_DELTA_1HOP = 3;
   FRAME_KIND_FAST_ZSTD = 4;
+  FRAME_KIND_STREAM_OPTIMIZED = 5;
 }
 
 enum KleinTransform {

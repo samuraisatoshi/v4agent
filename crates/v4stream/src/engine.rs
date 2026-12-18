@@ -18,13 +18,54 @@ use crate::fast::{compress_fast_frame, decompress_fast_frame, inspect_fast_frame
 
 const V4ZIP_MAGIC: [u8; 8] = *b"V4ZIPNEW";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompressionProfile {
+    #[default]
+    MaxCompression,
+    StreamOptimized,
+}
+
+impl CompressionProfile {
+    pub fn parse(raw: &str) -> Result<Self, StreamError> {
+        match raw {
+            "max-compression" => Ok(Self::MaxCompression),
+            "stream-optimized" => Ok(Self::StreamOptimized),
+            _ => Err(StreamError::InvalidArgument(format!(
+                "invalid profile: {raw} (expected max-compression or stream-optimized)"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MaxCompression => "max-compression",
+            Self::StreamOptimized => "stream-optimized",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CompressOptions {
     pub fastq: bool,
     pub fast_mode: bool,
+    pub profile: CompressionProfile,
     pub threads: usize,
     pub frame_size_bytes: usize,
     pub keyframe_interval: usize,
+}
+
+impl CompressOptions {
+    pub fn with_profile(mut self, profile: CompressionProfile) -> Self {
+        self.profile = profile;
+        if matches!(profile, CompressionProfile::MaxCompression) {
+            self.fast_mode = false;
+        }
+        self
+    }
+
+    pub fn profile(&self) -> CompressionProfile {
+        self.profile
+    }
 }
 
 impl Default for CompressOptions {
@@ -32,6 +73,7 @@ impl Default for CompressOptions {
         Self {
             fastq: false,
             fast_mode: false,
+            profile: CompressionProfile::MaxCompression,
             threads: 0,
             frame_size_bytes: 256 * 1024,
             keyframe_interval: 8,
@@ -97,6 +139,13 @@ pub(crate) fn ontology_from_frame(frame: &[u8], orig_len: u64, crc: u32) -> Onto
     }
 }
 
+fn to_sys_profile(profile: CompressionProfile) -> v4zip_sys::CompressionProfile {
+    match profile {
+        CompressionProfile::MaxCompression => v4zip_sys::CompressionProfile::MaxCompression,
+        CompressionProfile::StreamOptimized => v4zip_sys::CompressionProfile::StreamOptimized,
+    }
+}
+
 fn encode_fast_chunk(chunk: &RecordChunk, fastq: bool) -> Result<EncodedChunkResult, StreamError> {
     let frame_bytes = compress_fast_frame(&chunk.bytes, fastq)?;
     let crc = v4proto::crc32(&chunk.bytes);
@@ -122,17 +171,29 @@ fn encode_fast_chunk(chunk: &RecordChunk, fastq: bool) -> Result<EncodedChunkRes
 fn encode_independent_chunk(
     chunk: &RecordChunk,
     fastq: bool,
+    profile: CompressionProfile,
 ) -> Result<EncodedChunkResult, StreamError> {
-    let frame_bytes = v4zip_sys::compress_frame(&chunk.bytes, fastq, false, false)?;
+    let frame_bytes = v4zip_sys::compress_frame_with_profile(
+        &chunk.bytes,
+        fastq,
+        chunk.fasta_continuation,
+        false,
+        to_sys_profile(profile),
+    )?;
     let crc = v4proto::crc32(&chunk.bytes);
     let onto = ontology_from_frame(&frame_bytes, chunk.bytes.len() as u64, crc);
+    let kind = if profile == CompressionProfile::StreamOptimized {
+        FrameKind::StreamOptimized
+    } else {
+        FrameKind::Independent
+    };
     Ok(EncodedChunkResult {
         frame_bytes,
         original_bytes: chunk.bytes.len() as u64,
         dna_bases: onto.total_bases,
         original_crc32: crc,
         frame_version: 5,
-        kind: FrameKind::Independent,
+        kind,
         has_founder: false,
         founder_frame_index: 0,
         ontology: Some(onto),
@@ -143,10 +204,14 @@ fn encode_founder_group(
     group_start_idx: u32,
     chunks: &[RecordChunk],
     fastq: bool,
+    profile: CompressionProfile,
 ) -> Result<Vec<EncodedChunkResult>, StreamError> {
     let mut out = Vec::with_capacity(chunks.len());
-    let (founder_enc, founder_frame) =
-        v4zip_sys::FounderEncoder::new(&chunks[0].bytes, fastq)?;
+    let (founder_enc, founder_frame) = v4zip_sys::FounderEncoder::new_with_profile(
+        &chunks[0].bytes,
+        fastq,
+        to_sys_profile(profile),
+    )?;
     let founder_crc = v4proto::crc32(&chunks[0].bytes);
     let founder_onto = ontology_from_frame(&founder_frame, chunks[0].bytes.len() as u64, founder_crc);
     out.push(EncodedChunkResult {
@@ -162,7 +227,8 @@ fn encode_founder_group(
     });
 
     for chunk in &chunks[1..] {
-        let delta_frame = founder_enc.compress_delta(&chunk.bytes, fastq, false)?;
+        let delta_frame =
+            founder_enc.compress_delta(&chunk.bytes, fastq, chunk.fasta_continuation)?;
         let crc = v4proto::crc32(&chunk.bytes);
         let onto = ontology_from_frame(&delta_frame, chunk.bytes.len() as u64, crc);
         out.push(EncodedChunkResult {
@@ -210,7 +276,7 @@ pub fn compress_stream<R: Read, W: Write>(
     let pool = build_pool(opts.threads)?;
     let encoded_frames: Vec<EncodedChunkResult> = if chunks.is_empty() {
         Vec::new()
-    } else if opts.fast_mode {
+    } else if opts.fast_mode && opts.profile == CompressionProfile::MaxCompression {
         pool.install(|| {
             chunks
                 .par_iter()
@@ -221,7 +287,7 @@ pub fn compress_stream<R: Read, W: Write>(
         pool.install(|| {
             chunks
                 .par_iter()
-                .map(|c| encode_independent_chunk(c, opts.fastq))
+                .map(|c| encode_independent_chunk(c, opts.fastq, opts.profile))
                 .collect::<Result<Vec<_>, _>>()
         })?
     } else {
@@ -234,7 +300,9 @@ pub fn compress_stream<R: Read, W: Write>(
         let nested = pool.install(|| {
             group_slices
                 .par_iter()
-                .map(|(start_idx, slice)| encode_founder_group(*start_idx, slice, opts.fastq))
+                .map(|(start_idx, slice)| {
+                    encode_founder_group(*start_idx, slice, opts.fastq, opts.profile)
+                })
                 .collect::<Result<Vec<_>, _>>()
         })?;
         nested.into_iter().flatten().collect()
@@ -249,7 +317,7 @@ pub fn compress_stream<R: Read, W: Write>(
     for (idx, (chunk, enc)) in chunks.iter().zip(encoded_frames.iter()).enumerate() {
         writer.write_all(&enc.frame_bytes)?;
         let compressed_bytes = enc.frame_bytes.len() as u64;
-        let first_record_index = chunk.records.first().map(|r| r.record_index).unwrap_or(0);
+        let first_record_index = chunk.first_record_index;
         let record_count = chunk.records.len() as u32;
 
         frame_entries.push(FrameEntry {
@@ -263,7 +331,7 @@ pub fn compress_stream<R: Read, W: Write>(
             kind: enc.kind as i32,
             has_founder: enc.has_founder,
             founder_frame_index: enc.founder_frame_index,
-            fasta_continuation: false,
+            fasta_continuation: chunk.fasta_continuation,
             first_record_index,
             record_count,
             ontology: enc.ontology.clone(),
@@ -275,7 +343,7 @@ pub fn compress_stream<R: Read, W: Write>(
                 accession: rec.accession.clone(),
                 header: rec.header.clone(),
                 first_frame_index: idx as u32,
-                frame_span: 1,
+                frame_span: rec.frame_span,
                 offset_in_first_frame: rec.offset_in_frame,
                 record_bytes: rec.record_bytes,
                 base_count: rec.base_count,

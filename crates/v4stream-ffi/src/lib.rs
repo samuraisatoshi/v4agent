@@ -2,8 +2,8 @@ use std::ffi::CStr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use v4stream::{
-    CompressOptions, FileRangeSource, IndexedArchive, MemoryRangeSource, StreamDecoder,
-    StreamEncoder, StreamError,
+    CompressOptions, CompressionProfile, FileRangeSource, IndexedArchive, MemoryRangeSource,
+    StreamDecoder, StreamEncoder, StreamError,
 };
 
 pub const V4STREAM_OK: i32 = 0;
@@ -26,6 +26,8 @@ pub struct v4stream_buffer_t {
 pub struct v4stream_options_t {
     pub fastq: u8,
     pub fast_mode: u8,
+    pub profile: u8,
+    pub reserved: u8,
     pub threads: u32,
     pub frame_size_bytes: u32,
     pub keyframe_interval: u32,
@@ -96,7 +98,7 @@ fn guard_ffi<F: FnOnce() -> i32>(f: F) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn v4stream_abi_version() -> u32 {
-    2
+    3
 }
 
 #[no_mangle]
@@ -139,6 +141,10 @@ pub extern "C" fn v4stream_encoder_new(
                 fastq: raw.fastq != 0,
                 fast_mode: raw.fast_mode != 0,
                 threads: raw.threads as usize,
+        profile: match raw.profile {
+            1 => CompressionProfile::StreamOptimized,
+            _ => CompressionProfile::MaxCompression,
+        },
                 frame_size_bytes: if raw.frame_size_bytes == 0 {
                     defaults.frame_size_bytes
                 } else {
@@ -456,6 +462,35 @@ pub extern "C" fn v4stream_slice_read(
         match res {
             Ok(bytes) => {
                 write_owned_buffer(bytes, out_record);
+                V4STREAM_OK
+            }
+            Err(err) => map_stream_error(err),
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn v4stream_frame_read(
+    idx: *const v4stream_index_t,
+    frame_index: u32,
+    out_frame: *mut v4stream_buffer_t,
+) -> i32 {
+    guard_ffi(|| {
+        if idx.is_null() || out_frame.is_null() {
+            return V4STREAM_ERR_INVALID_ARG;
+        }
+        unsafe {
+            (*out_frame).data = std::ptr::null_mut();
+            (*out_frame).len = 0;
+        }
+        let idx_ref = unsafe { &*idx };
+        let res = match &idx_ref.backing {
+            IndexBacking::Buffer(a) => a.extract_frame(frame_index),
+            IndexBacking::File(a) => a.extract_frame(frame_index),
+        };
+        match res {
+            Ok(bytes) => {
+                write_owned_buffer(bytes, out_frame);
                 V4STREAM_OK
             }
             Err(err) => map_stream_error(err),

@@ -7,7 +7,7 @@ pub mod index;
 pub mod paired;
 pub mod streaming;
 
-pub use engine::{compress_stream, decompress_stream, CompressOptions};
+pub use engine::{compress_stream, decompress_stream, CompressOptions, CompressionProfile};
 pub use error::StreamError;
 pub use http_range::HttpRangeSource;
 pub use index::{ByteRangeSource, FileRangeSource, IndexedArchive, MemoryRangeSource};
