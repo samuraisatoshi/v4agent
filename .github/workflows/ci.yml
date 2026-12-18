@@ -44,7 +44,7 @@ jobs:
       - name: Install native dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake libzstd-dev pkg-config protobuf-compiler ripgrep
+          sudo apt-get install -y build-essential cmake libzstd-dev pkg-config protobuf-compiler ripgrep z3
 
       - name: Build upstream v4zip CLI binary for parity tests
         run: |
@@ -87,6 +87,12 @@ jobs:
       - name: Run release fast-mode throughput test
         working-directory: v4agent
         run: cargo test --release -p v4stream --test streaming_tests fast_mode_throughput_and_sha256_lossless
+
+      - name: Cache spock binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/spock
+          key: spock-cli-linux-v1-${{ runner.arch }}
 
       - name: Install and run SPOCK formal verification
         working-directory: v4agent
