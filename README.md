@@ -85,6 +85,18 @@ See [benchmarks-v4agent.md](file:///Users/jfoc/Development/v4agent/docs/benchmar
 
 ---
 
+## Wiki and Researcher Guides
+
+Read the EN-US researcher wiki in [wiki/Home.md](wiki/Home.md) for local setup, economic rationale, protocol contracts, and compression profile guidance:
+
+- [Home](wiki/Home.md) — Core two-stage concept and local-first architecture.
+- [Why It Matters](wiki/Why-It-Matters.md) — Token savings, direct compressed search, streaming concurrency, and plane separation.
+- [Quickstart MCP](wiki/Quickstart-MCP.md) — Connect `v4agent` to Claude Desktop, Claude Code CLI, Antigravity, and Cursor.
+- [Protocol and Tools](wiki/Protocol-and-Tools.md) — Stage-1 MCP tools, ConnectRPC/gRPC routes, `SliceTicket`, and standalone `v4stream`.
+- [Choosing a Profile and Workflows](wiki/Choosing-a-Profile-and-Workflows.md) — `max-compression` vs `stream-optimized`, dataset ratios, and local recipes.
+
+---
+
 ## Citation
 
 If you use `v4agent` or `v4stream` in academic projects or derivative research, cite both this software and the underlying `v4zip` engine. See [CITATION.cff](CITATION.cff) for machine-readable citation metadata.
