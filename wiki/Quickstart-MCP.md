@@ -83,6 +83,8 @@ Most MCP hosts use the standard `mcpServers` JSON structure:
 }
 ```
 
+For OpenAI Codex CLI, OpenCode, ACP orchestrators, and xAI Grok with OpenClaw multi-channel bots, see [Workbench Integrations](Workbench-Integrations.md).
+
 ---
 
 ## 4. Optional Server Modes for Pipelines
