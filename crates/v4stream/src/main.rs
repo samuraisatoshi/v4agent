@@ -1,0 +1,260 @@
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::process::ExitCode;
+
+use v4proto::read_footer_from_archive;
+use v4stream::{
+    compress_paired_fastq, compress_stream, decompress_paired_fastq, decompress_stream,
+    CompressOptions, FileRangeSource, HttpRangeSource, IndexedArchive, StreamError,
+};
+
+fn parse_size_arg(raw: &str) -> Result<usize, StreamError> {
+    if let Some(s) = raw.strip_suffix(['K', 'k']) {
+        let v: usize = s
+            .parse()
+            .map_err(|_| StreamError::InvalidArgument(format!("invalid size: {raw}")))?;
+        return Ok(v * 1024);
+    }
+    if let Some(s) = raw.strip_suffix(['M', 'm']) {
+        let v: usize = s
+            .parse()
+            .map_err(|_| StreamError::InvalidArgument(format!("invalid size: {raw}")))?;
+        return Ok(v * 1024 * 1024);
+    }
+    raw.parse()
+        .map_err(|_| StreamError::InvalidArgument(format!("invalid size: {raw}")))
+}
+
+fn open_input(path: &str) -> Result<Box<dyn Read>, StreamError> {
+    if path == "-" {
+        Ok(Box::new(io::stdin().lock()))
+    } else {
+        Ok(Box::new(BufReader::new(File::open(path)?)))
+    }
+}
+
+fn open_output(path: &str) -> Result<Box<dyn Write>, StreamError> {
+    if path == "-" {
+        Ok(Box::new(io::stdout().lock()))
+    } else {
+        Ok(Box::new(BufWriter::new(File::create(path)?)))
+    }
+}
+
+fn run_cli() -> Result<(), StreamError> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        println!(
+            "v4stream {} - commands: compress | decompress | inspect | query | slice | compress-paired | decompress-paired",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(());
+    }
+
+    let cmd = args[1].as_str();
+    let mut input_path = "-".to_string();
+    let mut output_path = "-".to_string();
+    let mut r1_path = String::new();
+    let mut r2_path = String::new();
+    let mut accession_filter: Option<String> = None;
+    let mut tag_filter: Option<(String, String)> = None;
+    let mut opts = CompressOptions::default();
+    let mut max_output = usize::MAX;
+
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-i" | "--input" => {
+                i += 1;
+                input_path = args
+                    .get(i)
+                    .ok_or_else(|| StreamError::InvalidArgument("missing --input value".to_string()))?
+                    .clone();
+            }
+            "-o" | "--output" => {
+                i += 1;
+                output_path = args
+                    .get(i)
+                    .ok_or_else(|| StreamError::InvalidArgument("missing --output value".to_string()))?
+                    .clone();
+            }
+            "-1" => {
+                i += 1;
+                r1_path = args
+                    .get(i)
+                    .ok_or_else(|| StreamError::InvalidArgument("missing -1 value".to_string()))?
+                    .clone();
+            }
+            "-2" => {
+                i += 1;
+                r2_path = args
+                    .get(i)
+                    .ok_or_else(|| StreamError::InvalidArgument("missing -2 value".to_string()))?
+                    .clone();
+            }
+            "--accession" => {
+                i += 1;
+                accession_filter = Some(
+                    args.get(i)
+                        .ok_or_else(|| {
+                            StreamError::InvalidArgument("missing --accession value".to_string())
+                        })?
+                        .clone(),
+                );
+            }
+            "--tag" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| StreamError::InvalidArgument("missing --tag value".to_string()))?;
+                let (k, v) = raw.split_once('=').ok_or_else(|| {
+                    StreamError::InvalidArgument("expected --tag KEY=VALUE".to_string())
+                })?;
+                tag_filter = Some((k.to_string(), v.to_string()));
+            }
+            "--fastq" => opts.fastq = true,
+            "--fast" => opts.fast_mode = true,
+            "-t" | "--threads" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    StreamError::InvalidArgument("missing --threads value".to_string())
+                })?;
+                opts.threads = v
+                    .parse()
+                    .map_err(|_| StreamError::InvalidArgument(format!("invalid threads: {v}")))?;
+            }
+            "--frame-size" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    StreamError::InvalidArgument("missing --frame-size value".to_string())
+                })?;
+                opts.frame_size_bytes = parse_size_arg(v)?;
+            }
+            "--keyframe-interval" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    StreamError::InvalidArgument("missing --keyframe-interval value".to_string())
+                })?;
+                opts.keyframe_interval = v.parse().map_err(|_| {
+                    StreamError::InvalidArgument(format!("invalid keyframe-interval: {v}"))
+                })?;
+            }
+            "--max-output" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    StreamError::InvalidArgument("missing --max-output value".to_string())
+                })?;
+                max_output = parse_size_arg(v)?;
+            }
+            other => {
+                return Err(StreamError::InvalidArgument(format!("unknown option: {other}")));
+            }
+        }
+        i += 1;
+    }
+
+    match cmd {
+        "compress" => {
+            let reader = open_input(&input_path)?;
+            let writer = open_output(&output_path)?;
+            let _ = compress_stream(reader, writer, &opts)?;
+            Ok(())
+        }
+        "decompress" => {
+            let reader = open_input(&input_path)?;
+            let writer = open_output(&output_path)?;
+            let _ = decompress_stream(reader, writer, opts.threads, max_output)?;
+            Ok(())
+        }
+        "inspect" => {
+            let mut reader = open_input(&input_path)?;
+            let mut data = Vec::new();
+            reader.read_to_end(&mut data)?;
+            let (_, footer) = read_footer_from_archive(&data)?;
+            let json = serde_json::to_string_pretty(&footer)
+                .map_err(|e| StreamError::Format(e.to_string()))?;
+            println!("{json}");
+            Ok(())
+        }
+        "query" | "slice" => {
+            let is_slice = cmd == "slice";
+            let mut writer = open_output(&output_path)?;
+            let mut matched = Vec::new();
+            if input_path.starts_with("http://") {
+                let archive = IndexedArchive::open(HttpRangeSource::connect(&input_path)?)?;
+                let hits = if let Some(acc) = &accession_filter {
+                    archive.query_by_accession(acc)
+                } else if let Some((k, v)) = &tag_filter {
+                    archive.query_by_tag(k, v)
+                } else {
+                    archive.footer().records.iter().collect()
+                };
+                if is_slice {
+                    let idxs: Vec<u32> = hits.iter().map(|r| r.record_index).collect();
+                    let payload = archive.extract_records(&idxs)?;
+                    writer.write_all(&payload)?;
+                } else {
+                    for h in hits {
+                        matched.push(h.clone());
+                    }
+                }
+            } else {
+                let archive = IndexedArchive::open(FileRangeSource::open(&input_path)?)?;
+                let hits = if let Some(acc) = &accession_filter {
+                    archive.query_by_accession(acc)
+                } else if let Some((k, v)) = &tag_filter {
+                    archive.query_by_tag(k, v)
+                } else {
+                    archive.footer().records.iter().collect()
+                };
+                if is_slice {
+                    let idxs: Vec<u32> = hits.iter().map(|r| r.record_index).collect();
+                    let payload = archive.extract_records(&idxs)?;
+                    writer.write_all(&payload)?;
+                } else {
+                    for h in hits {
+                        matched.push(h.clone());
+                    }
+                }
+            }
+            if !is_slice {
+                let json = serde_json::to_string_pretty(&matched)
+                    .map_err(|e| StreamError::Format(e.to_string()))?;
+                writeln!(writer, "{json}")?;
+            }
+            writer.flush()?;
+            Ok(())
+        }
+        "compress-paired" => {
+            let r1 = fs::read(&r1_path)?;
+            let r2 = fs::read(&r2_path)?;
+            let writer = open_output(&output_path)?;
+            let _ = compress_paired_fastq(&r1, &r2, writer, &opts)?;
+            Ok(())
+        }
+        "decompress-paired" => {
+            let archive = fs::read(&input_path)?;
+            let (out1, out2) = decompress_paired_fastq(&archive)?;
+            fs::write(&r1_path, &out1)?;
+            fs::write(&r2_path, &out2)?;
+            Ok(())
+        }
+        "--version" | "-V" => {
+            println!("v4stream {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        other => Err(StreamError::InvalidArgument(format!(
+            "unknown command: {other}"
+        ))),
+    }
+}
+
+fn main() -> ExitCode {
+    match run_cli() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("v4stream error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}

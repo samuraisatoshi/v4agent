@@ -1,0 +1,5 @@
+/target/
+/.spock/
+*.v4z
+*.v4zq
+*.v4zm

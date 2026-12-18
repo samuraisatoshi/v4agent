@@ -1,0 +1,129 @@
+const MAX_FRAMES: Nat;
+const ALLOW_MULTI_HOP_DRIFT: Bool;
+
+type FrameRole =
+    | RoleFounder
+    | RoleDelta;
+
+struct KeyframeState {
+    frame_count: Nat,
+    last_role: FrameRole,
+    active_hop_depth: Nat,
+    frames_loaded_for_slice: Nat,
+    slice_lossless: Bool,
+}
+
+impl KeyframeState {
+    action init() -> KeyframeState {
+        KeyframeState {
+            frame_count: 1,
+            last_role: RoleFounder,
+            active_hop_depth: 0,
+            frames_loaded_for_slice: 0,
+            slice_lossless: true,
+        }
+    }
+
+    action append_founder(self) -> KeyframeState {
+        require self.frame_count < MAX_FRAMES;
+        Self {
+            ..self,
+            frame_count: self.frame_count + 1,
+            last_role: RoleFounder,
+            active_hop_depth: 0,
+        }
+    }
+
+    action append_delta(self) -> KeyframeState {
+        require self.frame_count < MAX_FRAMES;
+        let next_depth = if ALLOW_MULTI_HOP_DRIFT && self.last_role == RoleDelta {
+            self.active_hop_depth + 1
+        } else {
+            1
+        };
+        Self {
+            ..self,
+            frame_count: self.frame_count + 1,
+            last_role: RoleDelta,
+            active_hop_depth: next_depth,
+        }
+    }
+
+    action extract_founder_slice(self) -> KeyframeState {
+        Self {
+            ..self,
+            frames_loaded_for_slice: 1,
+            slice_lossless: true,
+        }
+    }
+
+    action extract_delta_slice(self) -> KeyframeState {
+        require self.last_role == RoleDelta;
+        Self {
+            ..self,
+            frames_loaded_for_slice: self.active_hop_depth + 1,
+            slice_lossless: true,
+        }
+    }
+
+    action next(self) -> KeyframeState {
+        any {
+            self.append_founder(),
+            self.append_delta(),
+            self.extract_founder_slice(),
+            self.extract_delta_slice(),
+        }
+    }
+
+    fn one_hop_founder_only(self) -> Bool {
+        self.active_hop_depth <= 1
+    }
+
+    fn bounded_two_frame_decode(self) -> Bool {
+        self.frames_loaded_for_slice <= 2
+    }
+
+    fn lossless_slice_equivalence(self) -> Bool {
+        self.slice_lossless
+    }
+
+    fn keyframe_inductive(self) -> Bool {
+        self.frame_count >= 1
+        && self.active_hop_depth <= 1
+        && self.frames_loaded_for_slice <= 2
+        && self.slice_lossless
+        && (self.last_role == RoleFounder ==> self.active_hop_depth == 0)
+    }
+}
+
+model verify_keyframe_finite {
+    const MAX_FRAMES = 6;
+    const ALLOW_MULTI_HOP_DRIFT = false;
+    init = KeyframeState::init;
+    next = KeyframeState::next;
+    invariants = [
+        KeyframeState::one_hop_founder_only,
+        KeyframeState::bounded_two_frame_decode,
+        KeyframeState::lossless_slice_equivalence,
+    ];
+    deadlock = false;
+}
+
+model bug_multi_hop_drift {
+    ..verify_keyframe_finite;
+    const ALLOW_MULTI_HOP_DRIFT = true;
+    expect = invariant(KeyframeState::one_hop_founder_only);
+}
+
+model prove_keyframe_unbounded {
+    const ALLOW_MULTI_HOP_DRIFT = false;
+    init = KeyframeState::init;
+    next = KeyframeState::next;
+    inductive = [KeyframeState::keyframe_inductive];
+    invariants = [
+        KeyframeState::one_hop_founder_only,
+        KeyframeState::bounded_two_frame_decode,
+        KeyframeState::lossless_slice_equivalence,
+    ];
+    deadlock = false;
+}

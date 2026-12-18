@@ -1,0 +1,21 @@
+[package]
+name = "v4agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[dependencies]
+v4proto = { path = "../v4proto" }
+v4stream = { path = "../v4stream" }
+libc = "0.2"
+prost = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time"] }
+tonic = "0.12"
+tokio-stream = "0.1"
+
+[build-dependencies]
+tonic-build = "0.12"

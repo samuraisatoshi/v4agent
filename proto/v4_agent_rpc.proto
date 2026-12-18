@@ -1,0 +1,81 @@
+syntax = "proto3";
+
+package v4proto.agent.v1;
+
+import "v4_container.proto";
+
+enum SlicePayloadFormat {
+  SLICE_PAYLOAD_FORMAT_UNSPECIFIED = 0;
+  SLICE_PAYLOAD_FORMAT_COMPRESSED_V4Z_FRAMES = 1;
+  SLICE_PAYLOAD_FORMAT_DECODED_FASTA = 2;
+  SLICE_PAYLOAD_FORMAT_DECODED_FASTQ = 3;
+}
+
+message TagFilter {
+  string key = 1;
+  string value = 2;
+}
+
+message QueryRequest {
+  string archive_uri = 1;
+  repeated string accessions = 2;
+  repeated TagFilter tag_filters = 3;
+  uint32 max_records = 4;
+  uint64 max_decoded_bytes = 5;
+  SlicePayloadFormat preferred_format = 6;
+  bool include_ontology_diff = 7;
+}
+
+message ByteRange {
+  uint64 offset = 1;
+  uint64 length = 2;
+  uint32 frame_index = 3;
+  bool is_founder_frame = 4;
+}
+
+message RecordHit {
+  uint32 record_index = 1;
+  string accession = 2;
+  string header = 3;
+  uint64 base_count = 4;
+  uint64 record_bytes = 5;
+  uint32 frame_index = 6;
+  bool requires_founder = 7;
+  uint32 founder_frame_index = 8;
+}
+
+message SliceTicket {
+  string ticket_id = 1;
+  string archive_uri = 2;
+  bytes archive_sha256 = 3;
+  bytes ticket_digest_sha256 = 4;
+  SlicePayloadFormat payload_format = 5;
+  repeated uint32 record_indices = 6;
+  repeated ByteRange frame_ranges = 7;
+  uint64 estimated_compressed_bytes = 8;
+  uint64 estimated_decoded_bytes = 9;
+  uint64 issued_at_unix_ms = 10;
+  uint64 expires_at_unix_ms = 11;
+}
+
+message SliceManifest {
+  string archive_uri = 1;
+  v4proto.container.v1.SequenceFormat sequence_format = 2;
+  uint32 matched_record_count = 3;
+  uint64 estimated_compressed_bytes = 4;
+  uint64 estimated_decoded_bytes = 5;
+  bool truncated_by_budget = 6;
+  repeated RecordHit hits = 7;
+  v4proto.container.v1.OntologicalDeltaSummary ontology_summary = 8;
+  SliceTicket slice_ticket = 9;
+}
+
+message SliceChunk {
+  string ticket_id = 1;
+  uint64 sequence_number = 2;
+  SlicePayloadFormat payload_format = 3;
+  uint32 frame_index = 4;
+  bytes payload = 5;
+  uint32 payload_crc32 = 6;
+  bool is_final = 7;
+}

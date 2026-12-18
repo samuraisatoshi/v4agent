@@ -1,0 +1,91 @@
+syntax = "proto3";
+
+package v4proto.container.v1;
+
+enum SequenceFormat {
+  SEQUENCE_FORMAT_UNSPECIFIED = 0;
+  SEQUENCE_FORMAT_FASTA = 1;
+  SEQUENCE_FORMAT_FASTQ = 2;
+  SEQUENCE_FORMAT_PAIRED_FASTQ = 3;
+}
+
+enum FrameKind {
+  FRAME_KIND_UNSPECIFIED = 0;
+  FRAME_KIND_INDEPENDENT = 1;
+  FRAME_KIND_FOUNDER_KEYFRAME = 2;
+  FRAME_KIND_DELTA_1HOP = 3;
+  FRAME_KIND_FAST_ZSTD = 4;
+}
+
+enum KleinTransform {
+  KLEIN_TRANSFORM_IDENTITY = 0;
+  KLEIN_TRANSFORM_REVERSE = 1;
+  KLEIN_TRANSFORM_COMPLEMENT = 2;
+  KLEIN_TRANSFORM_REVERSE_COMPLEMENT = 3;
+}
+
+message OntologicalDeltaSummary {
+  uint64 total_bases = 1;
+  uint64 literal_bases = 2;
+  uint64 exact_homology_bases = 3;
+  uint64 approx_homology_bases = 4;
+  uint64 motif_dictionary_bases = 5;
+  uint64 hairpin_bases = 6;
+  uint64 transition_count = 7;
+  uint64 transversion_count = 8;
+  uint32 dictionary_entries = 9;
+  uint32 dna_strategy = 10;
+  uint64 identity_hits = 11;
+  uint64 reverse_hits = 12;
+  uint64 complement_hits = 13;
+  uint64 reverse_complement_hits = 14;
+}
+
+message FrameEntry {
+  uint32 frame_index = 1;
+  uint64 byte_offset = 2;
+  uint64 compressed_bytes = 3;
+  uint64 original_bytes = 4;
+  uint64 dna_bases = 5;
+  uint32 original_crc32 = 6;
+  uint32 frame_version = 7;
+  FrameKind kind = 8;
+  bool has_founder = 9;
+  uint32 founder_frame_index = 10;
+  bool fasta_continuation = 11;
+  uint32 first_record_index = 12;
+  uint32 record_count = 13;
+  OntologicalDeltaSummary ontology = 14;
+}
+
+message RecordIndexEntry {
+  uint32 record_index = 1;
+  string accession = 2;
+  string header = 3;
+  uint32 first_frame_index = 4;
+  uint32 frame_span = 5;
+  uint64 offset_in_first_frame = 6;
+  uint64 record_bytes = 7;
+  uint64 base_count = 8;
+  uint32 mate_pair_group = 9;
+  uint32 mate_role = 10;
+}
+
+message TagPosting {
+  string key = 1;
+  string value = 2;
+  repeated uint32 record_indices = 3;
+}
+
+message V4FooterIndex {
+  uint32 schema_version = 1;
+  SequenceFormat sequence_format = 2;
+  uint64 total_original_bytes = 3;
+  uint64 total_compressed_frame_bytes = 4;
+  uint64 total_dna_bases = 5;
+  bytes archive_sha256 = 6;
+  repeated FrameEntry frames = 7;
+  repeated RecordIndexEntry records = 8;
+  repeated TagPosting tag_postings = 9;
+  OntologicalDeltaSummary archive_ontology = 10;
+}

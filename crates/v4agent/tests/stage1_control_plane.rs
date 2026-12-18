@@ -1,0 +1,242 @@
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+use v4agent::{
+    validate_ticket, AcpRouter, AgentErrorCode, ControlLimits, ControlPlane, McpServer,
+};
+use v4proto::agent::v1::{QueryRequest, SliceManifest, SlicePayloadFormat};
+use v4stream::{compress_stream, CompressOptions};
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("{}_{}_{}", prefix, std::process::id(), nanos));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn write_sample_archive(path: &PathBuf, records: usize, salt: &str) {
+    let mut fasta = Vec::new();
+    let motif = b"ACGTACGTACGTACGTACGTACGTACGTACGT";
+    for i in 0..records {
+        let gene = if i % 2 == 0 { "TP53" } else { "BRCA1" };
+        let header = format!(">SAMPLE_{salt}_{:03} [gene={gene}] [cohort=ACVC]\n", i);
+        fasta.extend_from_slice(header.as_bytes());
+        for rep in 0..8 {
+            fasta.extend_from_slice(motif);
+            if rep == 3 && salt == "B" {
+                fasta.extend_from_slice(b"TTTTGGGG");
+            }
+        }
+        fasta.push(b'\n');
+    }
+    let mut archive = Vec::new();
+    let opts = CompressOptions {
+        fastq: false,
+        fast_mode: false,
+        threads: 2,
+        frame_size_bytes: 1024,
+        keyframe_interval: 3,
+    };
+    compress_stream(fasta.as_slice(), &mut archive, &opts).expect("compress sample");
+    fs::write(path, &archive).expect("write sample archive");
+}
+
+fn assert_no_raw_dna(json_text: &str) {
+    assert!(!json_text.contains("ACGTACGTACGTACGT"));
+    assert!(!json_text.contains("TTTTGGGG"));
+}
+
+#[test]
+fn mcp_stage1_tools_and_zero_raw_dna() {
+    let tmp = TempDirGuard::new("v4agent_stage1_mcp");
+    let path_a = tmp.path.join("a.v4z");
+    let path_b = tmp.path.join("b.v4z");
+    write_sample_archive(&path_a, 12, "A");
+    write_sample_archive(&path_b, 14, "B");
+
+    let server = McpServer::new(ControlPlane::new(ControlLimits::default()));
+
+    let init_resp: Value = serde_json::from_str(
+        &server
+            .handle_line(&json!({"jsonrpc":"2.0","id":1,"method":"initialize"}).to_string())
+            .expect("init resp"),
+    )
+    .expect("json");
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "v4agent");
+
+    let list_resp: Value = serde_json::from_str(
+        &server
+            .handle_line(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}).to_string())
+            .expect("list resp"),
+    )
+    .expect("json");
+    let tools = list_resp["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 4);
+
+    let inspect_raw = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "inspect",
+                    "arguments": { "archiveUri": path_a.to_string_lossy() }
+                }
+            })
+            .to_string(),
+        )
+        .expect("inspect resp");
+    assert_no_raw_dna(&inspect_raw);
+    let inspect_val: Value = serde_json::from_str(&inspect_raw).expect("json");
+    assert_eq!(inspect_val["result"]["isError"], false);
+
+    let search_raw = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_headers",
+                    "arguments": {
+                        "archiveUri": path_a.to_string_lossy(),
+                        "tagFilters": [{"key": "gene", "value": "TP53"}]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("search resp");
+    assert_no_raw_dna(&search_raw);
+    let search_val: Value = serde_json::from_str(&search_raw).expect("json");
+    let search_text = search_val["result"]["content"][0]["text"]
+        .as_str()
+        .expect("search text");
+    let search_body: Value = serde_json::from_str(search_text).expect("search json");
+    assert_eq!(search_body["matchedCount"], 6);
+
+    let diff_raw = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "ontological_diff",
+                    "arguments": {
+                        "archiveA": path_a.to_string_lossy(),
+                        "archiveB": path_b.to_string_lossy()
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("diff resp");
+    assert_no_raw_dna(&diff_raw);
+    let diff_val: Value = serde_json::from_str(&diff_raw).expect("json");
+    let diff_text = diff_val["result"]["content"][0]["text"]
+        .as_str()
+        .expect("diff text");
+    let diff_body: Value = serde_json::from_str(diff_text).expect("diff json");
+    assert!(diff_body["totalBasesDelta"].as_i64().unwrap() > 0);
+}
+
+#[test]
+fn acp_handoff_ticket_determinism_and_typed_errors() {
+    let tmp = TempDirGuard::new("v4agent_stage1_acp");
+    let path_a = tmp.path.join("a.v4z");
+    write_sample_archive(&path_a, 12, "A");
+
+    let control = ControlPlane::new(ControlLimits {
+        max_records: 4,
+        max_decoded_bytes: 64 * 1024,
+        max_response_bytes: 512 * 1024,
+        ticket_ttl_ms: 60_000,
+    });
+
+    let req = QueryRequest {
+        archive_uri: path_a.to_string_lossy().to_string(),
+        accessions: Vec::new(),
+        tag_filters: vec![v4proto::agent::v1::TagFilter {
+            key: "gene".to_string(),
+            value: "BRCA1".to_string(),
+        }],
+        max_records: 0,
+        max_decoded_bytes: 0,
+        preferred_format: SlicePayloadFormat::DecodedFasta as i32,
+        include_ontology_diff: true,
+    };
+
+    let fixed_now = 1_700_000_000_000u64;
+    let m1 = control.issue_slice_ticket(&req, fixed_now).expect("manifest 1");
+    let m2 = control.issue_slice_ticket(&req, fixed_now).expect("manifest 2");
+    assert_eq!(m1, m2);
+    assert!(m1.truncated_by_budget);
+    assert_eq!(m1.matched_record_count, 4);
+
+    let ticket = m1.slice_ticket.as_ref().expect("ticket present");
+    assert_eq!(ticket.archive_sha256.len(), 32);
+    assert_eq!(ticket.ticket_digest_sha256.len(), 32);
+    assert!(!ticket.frame_ranges.is_empty());
+    assert!(validate_ticket(ticket, fixed_now + 1000).is_ok());
+
+    let expired_err = validate_ticket(ticket, fixed_now + 60_001).unwrap_err();
+    assert_eq!(expired_err.code, AgentErrorCode::ErrTicketExpired);
+
+    let mut tampered = ticket.clone();
+    tampered.estimated_decoded_bytes += 1;
+    let invalid_err = validate_ticket(&tampered, fixed_now + 1000).unwrap_err();
+    assert_eq!(invalid_err.code, AgentErrorCode::ErrTicketInvalid);
+
+    let router = AcpRouter::new(control);
+    let acp_out = router.dispatch(
+        &json!({
+            "requestId": "acp-1",
+            "action": "issue_slice_ticket",
+            "arguments": {
+                "archiveUri": path_a.to_string_lossy(),
+                "tagFilters": [{"key": "gene", "value": "TP53"}]
+            }
+        })
+        .to_string(),
+        fixed_now,
+    );
+    assert_no_raw_dna(&acp_out);
+    let acp_val: Value = serde_json::from_str(&acp_out).expect("acp json");
+    assert_eq!(acp_val["status"], "ok");
+    assert_eq!(acp_val["stage"], 1);
+    let manifest_roundtrip: SliceManifest =
+        serde_json::from_value(acp_val["payload"].clone()).expect("protojson manifest");
+    assert!(manifest_roundtrip.slice_ticket.is_some());
+
+    let missing_out = router.dispatch(
+        &json!({
+            "requestId": "acp-2",
+            "action": "inspect",
+            "arguments": { "archiveUri": "/nonexistent/missing.v4z" }
+        })
+        .to_string(),
+        fixed_now,
+    );
+    let missing_val: Value = serde_json::from_str(&missing_out).expect("missing json");
+    assert_eq!(missing_val["status"], "error");
+    assert_eq!(missing_val["error"]["code"], "ERR_ARCHIVE_NOT_FOUND");
+}

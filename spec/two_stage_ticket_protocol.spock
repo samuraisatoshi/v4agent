@@ -1,0 +1,180 @@
+const BYTE_BUDGET: Nat;
+const TICKET_TTL: Nat;
+const ALLOW_EXPIRED_TICKET_STREAM: Bool;
+
+type TicketPhase =
+    | Idle
+    | ManifestIssued
+    | Streaming
+    | Completed
+    | Rejected;
+
+struct TicketProtocolState {
+    phase: TicketPhase,
+    clock: Nat,
+    expires_at: Nat,
+    issued_bytes: Nat,
+    stream_bytes_sent: Nat,
+    raw_dna_in_stage1: Bool,
+    ticket_digest_valid: Bool,
+    chunk_crc_valid: Bool,
+    streamed_while_expired: Bool,
+}
+
+impl TicketProtocolState {
+    action init() -> TicketProtocolState {
+        TicketProtocolState {
+            phase: Idle,
+            clock: 0,
+            expires_at: 0,
+            issued_bytes: 0,
+            stream_bytes_sent: 0,
+            raw_dna_in_stage1: false,
+            ticket_digest_valid: false,
+            chunk_crc_valid: true,
+            streamed_while_expired: false,
+        }
+    }
+
+    action issue_manifest(self) -> TicketProtocolState {
+        require self.phase == Idle;
+        let req = one_of(1..=3);
+        let grant = if req.to_nat() <= BYTE_BUDGET { req.to_nat() } else { BYTE_BUDGET };
+        Self {
+            ..self,
+            phase: ManifestIssued,
+            expires_at: self.clock + TICKET_TTL,
+            issued_bytes: grant,
+            stream_bytes_sent: 0,
+            raw_dna_in_stage1: false,
+            ticket_digest_valid: true,
+        }
+    }
+
+    action tick_clock(self) -> TicketProtocolState {
+        Self {
+            ..self,
+            clock: self.clock + 1,
+        }
+    }
+
+    action start_stream(self) -> TicketProtocolState {
+        require self.phase == ManifestIssued
+            && self.ticket_digest_valid
+            && (self.clock <= self.expires_at || ALLOW_EXPIRED_TICKET_STREAM);
+        Self {
+            ..self,
+            phase: Streaming,
+            streamed_while_expired: self.streamed_while_expired || (self.clock > self.expires_at),
+        }
+    }
+
+    action reject_expired(self) -> TicketProtocolState {
+        require self.phase == ManifestIssued && self.clock > self.expires_at;
+        Self {
+            ..self,
+            phase: Rejected,
+        }
+    }
+
+    action send_chunk(self) -> TicketProtocolState {
+        require self.phase == Streaming && self.stream_bytes_sent < self.issued_bytes;
+        Self {
+            ..self,
+            stream_bytes_sent: self.stream_bytes_sent + 1,
+            chunk_crc_valid: true,
+        }
+    }
+
+    action finish_stream(self) -> TicketProtocolState {
+        require self.phase == Streaming && self.stream_bytes_sent == self.issued_bytes;
+        Self {
+            ..self,
+            phase: Completed,
+        }
+    }
+
+    action reset_session(self) -> TicketProtocolState {
+        require self.phase == Completed || self.phase == Rejected;
+        Self {
+            ..self,
+            phase: Idle,
+            issued_bytes: 0,
+            stream_bytes_sent: 0,
+            ticket_digest_valid: false,
+        }
+    }
+
+    action next(self) -> TicketProtocolState {
+        any {
+            self.issue_manifest(),
+            self.tick_clock(),
+            self.start_stream(),
+            self.reject_expired(),
+            self.send_chunk(),
+            self.finish_stream(),
+            self.reset_session(),
+        }
+    }
+
+    fn bounded_clock(self) -> Bool {
+        self.clock <= 6
+    }
+
+    fn stage1_zero_raw_dna(self) -> Bool {
+        !self.raw_dna_in_stage1
+    }
+
+    fn ticket_budget_bound(self) -> Bool {
+        self.issued_bytes <= BYTE_BUDGET && self.stream_bytes_sent <= self.issued_bytes
+    }
+
+    fn no_stream_on_expired_ticket(self) -> Bool {
+        !self.streamed_while_expired
+        && ((self.phase == Streaming || self.phase == Completed)
+            ==> (self.ticket_digest_valid && self.chunk_crc_valid))
+    }
+
+    fn ticket_inductive(self) -> Bool {
+        !self.raw_dna_in_stage1
+        && !self.streamed_while_expired
+        && self.issued_bytes <= BYTE_BUDGET
+        && self.stream_bytes_sent <= self.issued_bytes
+        && self.chunk_crc_valid
+        && ((self.phase == Streaming || self.phase == Completed) ==> self.ticket_digest_valid)
+    }
+}
+
+model verify_ticket_finite {
+    const BYTE_BUDGET = 2;
+    const TICKET_TTL = 2;
+    const ALLOW_EXPIRED_TICKET_STREAM = false;
+    init = TicketProtocolState::init;
+    next = TicketProtocolState::next;
+    constraints = [TicketProtocolState::bounded_clock];
+    invariants = [
+        TicketProtocolState::stage1_zero_raw_dna,
+        TicketProtocolState::ticket_budget_bound,
+        TicketProtocolState::no_stream_on_expired_ticket,
+    ];
+    deadlock = false;
+}
+
+model bug_expired_ticket_stream {
+    ..verify_ticket_finite;
+    const ALLOW_EXPIRED_TICKET_STREAM = true;
+    expect = invariant(TicketProtocolState::no_stream_on_expired_ticket);
+}
+
+model prove_ticket_unbounded {
+    const ALLOW_EXPIRED_TICKET_STREAM = false;
+    init = TicketProtocolState::init;
+    next = TicketProtocolState::next;
+    inductive = [TicketProtocolState::ticket_inductive];
+    invariants = [
+        TicketProtocolState::stage1_zero_raw_dna,
+        TicketProtocolState::ticket_budget_bound,
+        TicketProtocolState::no_stream_on_expired_ticket,
+    ];
+    deadlock = false;
+}

@@ -1,0 +1,242 @@
+use std::fs;
+use std::net::SocketAddr;
+use std::process::ExitCode;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use tokio::net::TcpListener;
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::transport::Server;
+use v4agent::{
+    current_unix_ms, ControlLimits, ControlPlane, DataPlaneService, McpServer,
+    V4AgentDataPlaneClient, V4AgentDataPlaneServer,
+};
+use v4proto::agent::v1::{QueryRequest, SlicePayloadFormat, TagFilter};
+use v4proto::{encode_manifest_protojson, verify_slice_chunk};
+use v4stream::{compress_stream, decompress_stream, CompressOptions};
+
+fn peak_rss_mb() -> f64 {
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    if rc != 0 {
+        return 0.0;
+    }
+    #[cfg(target_os = "macos")]
+    let bytes = usage.ru_maxrss as f64;
+    #[cfg(not(target_os = "macos"))]
+    let bytes = (usage.ru_maxrss as f64) * 1024.0;
+    bytes / (1024.0 * 1024.0)
+}
+
+fn generate_acvc_fasta(target_bytes: usize) -> Vec<u8> {
+    let motif = b"ACGTACGTACGTTTGCAACCGGTTAAACCCGGGTTTACGT";
+    let genes = ["TP53", "BRCA1", "EGFR", "KRAS", "MYC", "BRAF", "ALK", "PIK3CA"];
+    let mut out = Vec::with_capacity(target_bytes + 4096);
+    let mut idx = 0usize;
+    while out.len() < target_bytes {
+        let gene = genes[idx % genes.len()];
+        let hdr = format!(">ACVC_REC_{:06} [gene={gene}] [panel=ACVC_V4]\n", idx);
+        out.extend_from_slice(hdr.as_bytes());
+        for row in 0..8 {
+            for col in 0..80 {
+                out.push(motif[(idx * 5 + row * 7 + col) % motif.len()]);
+            }
+            out.push(b'\n');
+        }
+        idx += 1;
+    }
+    out
+}
+
+async fn run_benchmark(size_mb: usize) -> Result<(), Box<dyn std::error::Error>> {
+    let target_bytes = size_mb * 1024 * 1024;
+    let fasta = generate_acvc_fasta(target_bytes);
+    let raw_bytes = fasta.len();
+
+    let t0 = Instant::now();
+    let mut v5_archive = Vec::new();
+    let v5_opts = CompressOptions {
+        fastq: false,
+        fast_mode: false,
+        threads: 4,
+        frame_size_bytes: 256 * 1024,
+        keyframe_interval: 8,
+    };
+    compress_stream(fasta.as_slice(), &mut v5_archive, &v5_opts)?;
+    let v5_enc_sec = t0.elapsed().as_secs_f64();
+
+    let t1 = Instant::now();
+    let mut v5_restored = Vec::with_capacity(raw_bytes);
+    decompress_stream(v5_archive.as_slice(), &mut v5_restored, 4, usize::MAX)?;
+    let v5_dec_sec = t1.elapsed().as_secs_f64();
+    assert_eq!(v5_restored.len(), raw_bytes);
+
+    let t2 = Instant::now();
+    let mut fast_archive = Vec::new();
+    let fast_opts = CompressOptions {
+        fastq: false,
+        fast_mode: true,
+        threads: 4,
+        frame_size_bytes: 512 * 1024,
+        keyframe_interval: 1,
+    };
+    compress_stream(fasta.as_slice(), &mut fast_archive, &fast_opts)?;
+    let fast_enc_sec = t2.elapsed().as_secs_f64();
+
+    let t3 = Instant::now();
+    let mut fast_restored = Vec::with_capacity(raw_bytes);
+    decompress_stream(fast_archive.as_slice(), &mut fast_restored, 4, usize::MAX)?;
+    let fast_dec_sec = t3.elapsed().as_secs_f64();
+    assert_eq!(fast_restored.len(), raw_bytes);
+
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let tmp_path = std::env::temp_dir().join(format!("acvc_bench_{}_{}.v4z", std::process::id(), nanos));
+    fs::write(&tmp_path, &v5_archive)?;
+
+    let control = ControlPlane::new(ControlLimits {
+        max_records: 100_000,
+        max_decoded_bytes: 256 * 1024 * 1024,
+        max_response_bytes: 16 * 1024 * 1024,
+        ticket_ttl_ms: 300_000,
+    });
+    let req = QueryRequest {
+        archive_uri: tmp_path.to_string_lossy().to_string(),
+        accessions: Vec::new(),
+        tag_filters: vec![TagFilter {
+            key: "gene".to_string(),
+            value: "TP53".to_string(),
+        }],
+        max_records: 0,
+        max_decoded_bytes: 0,
+        preferred_format: SlicePayloadFormat::DecodedFasta as i32,
+        include_ontology_diff: true,
+    };
+
+    let manifest = control.issue_slice_ticket(&req, current_unix_ms())?;
+    let mut compact_manifest = manifest.clone();
+    compact_manifest.hits.truncate(3);
+    let compact_protojson = encode_manifest_protojson(&compact_manifest)?;
+
+    let raw_tokens_est = raw_bytes / 4;
+    let stage1_tokens_est = compact_protojson.len() / 4;
+    let token_reduction_pct = 100.0 * (1.0 - (stage1_tokens_est as f64 / raw_tokens_est as f64));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let incoming = TcpListenerStream::new(listener);
+    let server_handle = tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(V4AgentDataPlaneServer::new(DataPlaneService::default()))
+            .serve_with_incoming(incoming)
+            .await;
+    });
+
+    let endpoint = format!("http://{addr}");
+    let mut client = V4AgentDataPlaneClient::connect(endpoint).await?;
+    let ticket = manifest.slice_ticket.clone().unwrap();
+
+    let t4 = Instant::now();
+    let mut stream = client.stream_slice(ticket).await?.into_inner();
+    let mut streamed_bytes = 0usize;
+    let mut chunk_count = 0usize;
+    while let Some(chunk) = stream.message().await? {
+        verify_slice_chunk(&chunk)?;
+        streamed_bytes += chunk.payload.len();
+        chunk_count += 1;
+    }
+    let grpc_sec = t4.elapsed().as_secs_f64();
+    server_handle.abort();
+    let _ = fs::remove_file(&tmp_path);
+
+    let mb = raw_bytes as f64 / (1024.0 * 1024.0);
+    let grpc_mb = streamed_bytes as f64 / (1024.0 * 1024.0);
+    let peak_rss = peak_rss_mb();
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "rawBytes": raw_bytes,
+            "rawMegabytes": mb,
+            "v5CompressedBytes": v5_archive.len(),
+            "v5EncodeThroughputMBs": mb / v5_enc_sec.max(1e-9),
+            "v5DecodeThroughputMBs": mb / v5_dec_sec.max(1e-9),
+            "fastCompressedBytes": fast_archive.len(),
+            "fastEncodeThroughputMBs": mb / fast_enc_sec.max(1e-9),
+            "fastDecodeThroughputMBs": mb / fast_dec_sec.max(1e-9),
+            "grpcStreamedBytes": streamed_bytes,
+            "grpcChunkCount": chunk_count,
+            "grpcStreamThroughputMBs": grpc_mb / grpc_sec.max(1e-9),
+            "rawContextTokensEst": raw_tokens_est,
+            "stage1ProtoJsonTokensEst": stage1_tokens_est,
+            "tokenSavingsPercent": token_reduction_pct,
+            "peakRssMB": peak_rss
+        }))?
+    );
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 2 && args[1] == "mcp-stdio" {
+        let server = McpServer::new(ControlPlane::new(ControlLimits::default()));
+        if let Err(err) = server.serve_stdio() {
+            eprintln!("v4agent error: {err}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if args.len() >= 2 && args[1] == "grpc" {
+        let mut bind = "127.0.0.1:50051".to_string();
+        let mut i = 2usize;
+        while i < args.len() {
+            if args[i] == "--bind" && i + 1 < args.len() {
+                bind = args[i + 1].clone();
+                i += 1;
+            }
+            i += 1;
+        }
+        let addr: SocketAddr = match bind.parse() {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("invalid bind address: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(e) = Server::builder()
+            .add_service(V4AgentDataPlaneServer::new(DataPlaneService::default()))
+            .serve(addr)
+            .await
+        {
+            eprintln!("gRPC server error: {e}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if args.len() >= 2 && args[1] == "benchmark" {
+        let mut size_mb = 32usize;
+        let mut i = 2usize;
+        while i < args.len() {
+            if args[i] == "--size-mb" && i + 1 < args.len() {
+                if let Ok(v) = args[i + 1].parse::<usize>() {
+                    size_mb = v.max(1);
+                }
+                i += 1;
+            }
+            i += 1;
+        }
+        if let Err(e) = run_benchmark(size_mb).await {
+            eprintln!("benchmark error: {e}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    println!(
+        "v4agent {} (header={})",
+        env!("CARGO_PKG_VERSION"),
+        v4stream::max_frame_header_bytes()
+    );
+    ExitCode::SUCCESS
+}

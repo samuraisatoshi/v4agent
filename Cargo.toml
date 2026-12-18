@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/v4proto",
+    "crates/v4zip-sys",
+    "crates/v4stream",
+    "crates/v4stream-ffi",
+    "crates/v4agent",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"

@@ -1,0 +1,341 @@
+use std::io::{self, BufRead, Write};
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+use v4proto::agent::v1::{QueryRequest, SlicePayloadFormat, TagFilter};
+use v4proto::encode_manifest_protojson;
+
+use crate::control::{current_unix_ms, ControlPlane};
+use crate::error::{AgentError, AgentErrorCode};
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcRequest {
+    jsonrpc: String,
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectArgs {
+    archive_uri: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchHeadersArgs {
+    archive_uri: String,
+    #[serde(default)]
+    accessions: Vec<String>,
+    #[serde(default)]
+    tag_filters: Vec<TagFilterArg>,
+    limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TagFilterArg {
+    key: String,
+    value: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OntologicalDiffArgs {
+    archive_a: String,
+    archive_b: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssueSliceTicketArgs {
+    archive_uri: String,
+    #[serde(default)]
+    accessions: Vec<String>,
+    #[serde(default)]
+    tag_filters: Vec<TagFilterArg>,
+    #[serde(default)]
+    max_records: u32,
+    #[serde(default)]
+    max_decoded_bytes: u64,
+    preferred_format: Option<String>,
+    #[serde(default = "default_true")]
+    include_ontology_diff: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn parse_payload_format(raw: Option<&str>) -> Result<i32, AgentError> {
+    match raw {
+        None | Some("UNSPECIFIED") => Ok(SlicePayloadFormat::Unspecified as i32),
+        Some("COMPRESSED_V4Z_FRAMES") => Ok(SlicePayloadFormat::CompressedV4zFrames as i32),
+        Some("DECODED_FASTA") => Ok(SlicePayloadFormat::DecodedFasta as i32),
+        Some("DECODED_FASTQ") => Ok(SlicePayloadFormat::DecodedFastq as i32),
+        Some(other) => Err(AgentError::new(
+            AgentErrorCode::ErrInvalidParams,
+            format!("unknown preferredFormat: {other}"),
+        )),
+    }
+}
+
+pub struct McpServer {
+    control: ControlPlane,
+}
+
+impl McpServer {
+    pub fn new(control: ControlPlane) -> Self {
+        Self { control }
+    }
+
+    pub fn control(&self) -> &ControlPlane {
+        &self.control
+    }
+
+    pub fn handle_line(&self, line: &str) -> Option<String> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
+            Ok(r) => r,
+            Err(e) => {
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32700,
+                        "message": format!("parse error: {e}")
+                    }
+                });
+                return Some(resp.to_string());
+            }
+        };
+
+        let id = match req.id {
+            Some(v) => v,
+            None => return None,
+        };
+
+        if req.jsonrpc != "2.0" {
+            return Some(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32600,
+                        "message": "jsonrpc must be 2.0"
+                    }
+                })
+                .to_string(),
+            );
+        }
+
+        let response = match req.method.as_str() {
+            "initialize" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {
+                        "tools": {}
+                    },
+                    "serverInfo": {
+                        "name": "v4agent",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            }),
+            "ping" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {}
+            }),
+            "tools/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [
+                        {
+                            "name": "inspect",
+                            "description": "Inspect .v4z footer metadata and ontological summary without raw DNA",
+                            "inputSchema": {
+                                "type": "object",
+                                "required": ["archiveUri"],
+                                "properties": {
+                                    "archiveUri": { "type": "string" }
+                                }
+                            }
+                        },
+                        {
+                            "name": "search_headers",
+                            "description": "Query accessions and bracketed header tags from .v4z footer index",
+                            "inputSchema": {
+                                "type": "object",
+                                "required": ["archiveUri"],
+                                "properties": {
+                                    "archiveUri": { "type": "string" },
+                                    "accessions": { "type": "array", "items": { "type": "string" } },
+                                    "tagFilters": { "type": "array" },
+                                    "limit": { "type": "integer" }
+                                }
+                            }
+                        },
+                        {
+                            "name": "ontological_diff",
+                            "description": "Compare Kimura V4 ontological summaries between two .v4z archives",
+                            "inputSchema": {
+                                "type": "object",
+                                "required": ["archiveA", "archiveB"],
+                                "properties": {
+                                    "archiveA": { "type": "string" },
+                                    "archiveB": { "type": "string" }
+                                }
+                            }
+                        },
+                        {
+                            "name": "issue_slice_ticket",
+                            "description": "Issue deterministic Stage-1 ProtoJSON SliceManifest and SHA-256 SliceTicket",
+                            "inputSchema": {
+                                "type": "object",
+                                "required": ["archiveUri"],
+                                "properties": {
+                                    "archiveUri": { "type": "string" },
+                                    "accessions": { "type": "array", "items": { "type": "string" } },
+                                    "tagFilters": { "type": "array" },
+                                    "maxRecords": { "type": "integer" },
+                                    "maxDecodedBytes": { "type": "integer" },
+                                    "preferredFormat": { "type": "string" },
+                                    "includeOntologyDiff": { "type": "boolean" }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }),
+            "tools/call" => match self.dispatch_tool_call(req.params, current_unix_ms()) {
+                Ok(text) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": text }],
+                        "isError": false
+                    }
+                }),
+                Err(err) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": err.code.jsonrpc_code(),
+                        "message": err.message,
+                        "data": { "errorCode": err.code.as_str() }
+                    }
+                }),
+            },
+            other => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32601,
+                    "message": format!("method not found: {other}")
+                }
+            }),
+        };
+
+        Some(response.to_string())
+    }
+
+    pub fn dispatch_tool_call(&self, params: Value, now_ms: u64) -> Result<String, AgentError> {
+        let name = params
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| AgentError::new(AgentErrorCode::ErrInvalidParams, "missing tool name"))?;
+        let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+        match name {
+            "inspect" => {
+                let parsed: InspectArgs = serde_json::from_value(args)
+                    .map_err(|e| AgentError::new(AgentErrorCode::ErrInvalidParams, e.to_string()))?;
+                let report = self.control.inspect(&parsed.archive_uri)?;
+                serde_json::to_string(&report)
+                    .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))
+            }
+            "search_headers" => {
+                let parsed: SearchHeadersArgs = serde_json::from_value(args)
+                    .map_err(|e| AgentError::new(AgentErrorCode::ErrInvalidParams, e.to_string()))?;
+                let tfs: Vec<TagFilter> = parsed
+                    .tag_filters
+                    .into_iter()
+                    .map(|t| TagFilter {
+                        key: t.key,
+                        value: t.value,
+                    })
+                    .collect();
+                let report = self.control.search_headers(
+                    &parsed.archive_uri,
+                    &parsed.accessions,
+                    &tfs,
+                    parsed.limit,
+                )?;
+                serde_json::to_string(&report)
+                    .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))
+            }
+            "ontological_diff" => {
+                let parsed: OntologicalDiffArgs = serde_json::from_value(args)
+                    .map_err(|e| AgentError::new(AgentErrorCode::ErrInvalidParams, e.to_string()))?;
+                let report = self
+                    .control
+                    .ontological_diff(&parsed.archive_a, &parsed.archive_b)?;
+                serde_json::to_string(&report)
+                    .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))
+            }
+            "issue_slice_ticket" => {
+                let parsed: IssueSliceTicketArgs = serde_json::from_value(args)
+                    .map_err(|e| AgentError::new(AgentErrorCode::ErrInvalidParams, e.to_string()))?;
+                let req = QueryRequest {
+                    archive_uri: parsed.archive_uri,
+                    accessions: parsed.accessions,
+                    tag_filters: parsed
+                        .tag_filters
+                        .into_iter()
+                        .map(|t| TagFilter {
+                            key: t.key,
+                            value: t.value,
+                        })
+                        .collect(),
+                    max_records: parsed.max_records,
+                    max_decoded_bytes: parsed.max_decoded_bytes,
+                    preferred_format: parse_payload_format(parsed.preferred_format.as_deref())?,
+                    include_ontology_diff: parsed.include_ontology_diff,
+                };
+                let manifest = self.control.issue_slice_ticket(&req, now_ms)?;
+                encode_manifest_protojson(&manifest)
+                    .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))
+            }
+            unknown => Err(AgentError::new(
+                AgentErrorCode::ErrInvalidParams,
+                format!("unknown tool: {unknown}"),
+            )),
+        }
+    }
+
+    pub fn serve_stdio(&self) -> Result<(), AgentError> {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        let mut out_lock = stdout.lock();
+        for line_res in stdin.lock().lines() {
+            let line = line_res
+                .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))?;
+            if let Some(resp) = self.handle_line(&line) {
+                writeln!(out_lock, "{resp}")
+                    .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))?;
+                out_lock
+                    .flush()
+                    .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+}

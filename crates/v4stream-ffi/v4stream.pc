@@ -1,0 +1,10 @@
+prefix=/usr/local
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: libv4stream
+Description: Standalone C99 streaming biological compression and random-access library
+Version: 0.1.0
+Libs: -L${libdir} -lv4stream
+Cflags: -I${includedir}

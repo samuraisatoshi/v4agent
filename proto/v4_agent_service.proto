@@ -1,0 +1,9 @@
+syntax = "proto3";
+
+package v4proto.agent.v1;
+
+import "v4_agent_rpc.proto";
+
+service V4AgentDataPlane {
+  rpc StreamSlice(SliceTicket) returns (stream SliceChunk);
+}

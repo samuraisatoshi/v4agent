@@ -1,0 +1,132 @@
+const MAX_CHUNKS: Nat;
+const ALLOW_USE_AFTER_FREE: Bool;
+
+type HandlePhase =
+    | Unallocated
+    | Open
+    | Finished
+    | Freed;
+
+struct CFfiState {
+    phase: HandlePhase,
+    chunks_pushed: Nat,
+    leaked_buffers: Nat,
+    pushed_after_finish: Bool,
+    used_after_free: Bool,
+}
+
+impl CFfiState {
+    action init() -> CFfiState {
+        CFfiState {
+            phase: Unallocated,
+            chunks_pushed: 0,
+            leaked_buffers: 0,
+            pushed_after_finish: false,
+            used_after_free: false,
+        }
+    }
+
+    action new_handle(self) -> CFfiState {
+        require self.phase == Unallocated;
+        Self {
+            ..self,
+            phase: Open,
+            leaked_buffers: 1,
+        }
+    }
+
+    action push_chunk(self) -> CFfiState {
+        require self.phase == Open && self.chunks_pushed < MAX_CHUNKS;
+        Self {
+            ..self,
+            chunks_pushed: self.chunks_pushed + 1,
+        }
+    }
+
+    action finish_handle(self) -> CFfiState {
+        require self.phase == Open;
+        Self {
+            ..self,
+            phase: Finished,
+            leaked_buffers: 1,
+        }
+    }
+
+    action free_handle(self) -> CFfiState {
+        require self.phase == Open || self.phase == Finished;
+        Self {
+            ..self,
+            phase: Freed,
+            leaked_buffers: 0,
+        }
+    }
+
+    action invalid_call_guarded(self) -> CFfiState {
+        require self.phase == Freed;
+        let bad_uaf = ALLOW_USE_AFTER_FREE && self.phase == Freed;
+        Self {
+            ..self,
+            used_after_free: self.used_after_free || bad_uaf,
+        }
+    }
+
+    action next(self) -> CFfiState {
+        any {
+            self.new_handle(),
+            self.push_chunk(),
+            self.finish_handle(),
+            self.free_handle(),
+            self.invalid_call_guarded(),
+        }
+    }
+
+    fn no_push_after_finish(self) -> Bool {
+        !self.pushed_after_finish
+    }
+
+    fn no_use_after_free(self) -> Bool {
+        !self.used_after_free
+    }
+
+    fn zero_buffer_leak_on_freed(self) -> Bool {
+        (self.phase == Freed) ==> (self.leaked_buffers == 0)
+    }
+
+    fn c_ffi_inductive(self) -> Bool {
+        !self.pushed_after_finish
+        && !self.used_after_free
+        && ((self.phase == Unallocated || self.phase == Freed) ==> self.leaked_buffers == 0)
+    }
+}
+
+model verify_c_ffi_finite {
+    const MAX_CHUNKS = 4;
+    const ALLOW_USE_AFTER_FREE = false;
+    init = CFfiState::init;
+    next = CFfiState::next;
+    invariants = [
+        CFfiState::no_push_after_finish,
+        CFfiState::no_use_after_free,
+        CFfiState::zero_buffer_leak_on_freed,
+    ];
+    deadlock = false;
+}
+
+model bug_use_after_free {
+    ..verify_c_ffi_finite;
+    const ALLOW_USE_AFTER_FREE = true;
+    expect = invariant(CFfiState::no_use_after_free);
+}
+
+model prove_c_ffi_unbounded {
+    const ALLOW_USE_AFTER_FREE = false;
+    init = CFfiState::init;
+    next = CFfiState::next;
+    inductive = [CFfiState::c_ffi_inductive];
+    invariants = [
+        CFfiState::no_push_after_finish,
+        CFfiState::no_use_after_free,
+        CFfiState::zero_buffer_leak_on_freed,
+    ];
+    deadlock = false;
+}
