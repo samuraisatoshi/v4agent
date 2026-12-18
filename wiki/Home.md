@@ -1,8 +1,18 @@
+<p align="center">
+  <img src="../docs/assets/v4agent-logo.png" alt="v4agent and v4stream logo" width="120">
+</p>
+
 # v4agent and v4stream Wiki
 
 This wiki explains how researchers operate large local genomic archives with AI coding agents and scientific pipelines. It covers the core concept, economic gains, MCP setup, protocol reference, and compression profile selection.
 
 > **Core Principle:** The LLM reasons over indexed metadata. The binary engine streams only the requested DNA.
+
+<p align="center">
+  <img src="../docs/assets/v4agent-demo.gif" alt="v4agent and v4stream end-to-end demo" width="100%">
+</p>
+
+Open the full `1280×720` HD video at [v4agent-demo.mp4](../docs/assets/v4agent-demo.mp4).
 
 ---
 

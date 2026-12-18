@@ -1,6 +1,20 @@
+<p align="center">
+  <img src="docs/assets/v4agent-banner.png" alt="v4agent and v4stream banner" width="100%">
+</p>
+
 # v4agent and v4stream Platform
 
 This workspace builds a standalone streaming biological compression library (`v4stream` and C99 `v4stream-ffi`) and a two-stage agent gateway (`v4agent`). Both layers run on the [`v4zip`](https://github.com/michelyamagishi/v4zip) Klein four-group ontological codec.
+
+---
+
+## Live Demo
+
+Watch the real two-stage workflow capture (`v4stream compress` -> `v4agent mcp-stdio` -> `SliceTicket` -> verified `v4stream slice`). Open the full `1280×720` video at [docs/assets/v4agent-demo.mp4](docs/assets/v4agent-demo.mp4).
+
+<p align="center">
+  <img src="docs/assets/v4agent-demo.gif" alt="v4agent and v4stream end-to-end demo" width="100%">
+</p>
 
 ---
 
