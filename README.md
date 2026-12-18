@@ -82,3 +82,41 @@ v4agent benchmark --size-mb 32
 | `SPOCK` unbounded induction proofs | `156/156` obligations | `spec/*.spock` |
 
 See [benchmarks-v4agent.md](file:///Users/jfoc/Development/v4agent/docs/benchmarks-v4agent.md) for the full `v0.1.0` vs `v0.2.0` comparison tables.
+
+---
+
+## Citation
+
+If you use `v4agent` or `v4stream` in academic projects or derivative research, cite both this software and the underlying `v4zip` engine. See [CITATION.cff](CITATION.cff) for machine-readable citation metadata.
+
+```bibtex
+@software{chagas2026v4agent,
+  author  = {Chagas, J{\'u}lio F{\'a}bio de O.},
+  title   = {v4agent and v4stream: Streaming Biological Compression and Agent Gateway Platform},
+  version = {0.4.0},
+  year    = {2026},
+  note    = {Built on the v4zip Klein four-group ontological codec}
+}
+```
+
+Always cite the underlying [`v4zip`](https://github.com/michelyamagishi/v4zip) engine and its foundational book ([Publisher record](https://doi.org/10.1007/978-3-319-62689-5)):
+
+```bibtex
+@book{yamagishi2017mathematical,
+  title     = {Mathematical Grammar of Biology},
+  author    = {Yamagishi, Michel Eduardo Beleza},
+  year      = {2017},
+  publisher = {Springer International Publishing},
+  series    = {SpringerBriefs in Mathematics},
+  doi       = {10.1007/978-3-319-62689-5},
+  isbn      = {978-3-319-62689-5}
+}
+```
+
+---
+
+## License
+
+This repository uses an academic and non-commercial source-available license. You may use, study, modify, and create derivative works for academic, educational, and non-profit research without charge. Every academic project and derivative work must retain [LICENSE](LICENSE) and [NOTICE](NOTICE) and cite both `v4agent`/`v4stream` and `v4zip`.
+
+Commercial use, paid services, and commercial products require prior written authorization and a separate license from Júlio Fábio de O. Chagas. Send commercial licensing requests to `v4agent.kimono533@8shield.net`. The upstream `v4zip` engine remains under its own MIT License.

@@ -1,0 +1,42 @@
+cff-version: 1.2.0
+title: "v4agent and v4stream Platform"
+message: "If you use v4agent or v4stream in academic work or derivative research, cite both this software and the underlying v4zip engine. Academic use and academic derivatives are free under LICENSE; commercial use requires prior written authorization from the author."
+type: software
+version: "0.4.0"
+date-released: "2026-12-18"
+authors:
+  - family-names: "Chagas"
+    given-names: "Júlio Fábio de O."
+    email: "v4agent.kimono533@8shield.net"
+contact:
+  - family-names: "Chagas"
+    given-names: "Júlio Fábio de O."
+    email: "v4agent.kimono533@8shield.net"
+keywords:
+  - bioinformatics
+  - genomics
+  - fasta
+  - fastq
+  - streaming-compression
+  - klein-four-group
+  - v4zip
+  - v4stream
+  - v4agent
+references:
+  - type: software
+    title: "v4zip"
+    authors:
+      - family-names: "Yamagishi"
+        given-names: "Michel Eduardo Beleza"
+    repository-code: "https://github.com/michelyamagishi/v4zip"
+  - type: book
+    title: "Mathematical Grammar of Biology"
+    authors:
+      - family-names: "Yamagishi"
+        given-names: "Michel Eduardo Beleza"
+    year: 2017
+    publisher:
+      name: "Springer International Publishing"
+    collection-title: "SpringerBriefs in Mathematics"
+    doi: "10.1007/978-3-319-62689-5"
+    isbn: "978-3-319-62689-5"

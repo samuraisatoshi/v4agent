@@ -1,0 +1,98 @@
+v4agent and v4stream Academic and Non-Commercial Source-Available License v1.0
+
+Copyright (c) 2026 Júlio Fábio de O. Chagas. All rights reserved.
+
+This license governs use, copying, modification, and distribution of the v4agent
+and v4stream software platform.
+
+1. Definitions
+
+"Software" means the source code, object code, headers, protocol schemas,
+formal specifications, scripts, benchmarks, and documentation distributed in
+this repository, including the crates v4agent, v4stream, v4stream-ffi, v4proto,
+and v4zip-sys.
+
+"Author" means Júlio Fábio de O. Chagas, the copyright holder of this Software,
+reachable for licensing inquiries at v4agent.kimono533@8shield.net.
+
+"Academic and Non-Commercial Use" means use solely for scholarly research,
+scientific study, education, classroom teaching, coursework, or non-profit
+academic evaluation, without commercial advantage or monetary compensation.
+
+"Derivative Work" means any work based on or derived from this Software,
+including modifications, ports, forks, bindings, extensions, or integrations
+that incorporate a substantial portion of this Software.
+
+"Commercial Use" means any use intended for or directed toward commercial
+advantage or monetary compensation, including without limitation:
+  (a) developing, bundling, selling, licensing, or distributing any commercial
+      product or hardware/software appliance;
+  (b) offering the Software or a Derivative Work as a paid service, SaaS,
+      managed platform, cloud product, or revenue-generating API;
+  (c) internal production deployment by a for-profit organization for
+      commercial operations, products, or client deliverables; or
+  (d) commercial consulting, contract development, or fee-based support
+      services that incorporate or rely upon the Software or Derivative Works.
+
+2. Academic and Non-Commercial License Grant
+
+Subject to your strict compliance with all terms and conditions of this License,
+the Author grants you a free, worldwide, royalty-free, non-exclusive,
+non-transferable, revocable license to use, copy, study, modify, publish, and
+create Derivative Works of the Software solely for Academic and Non-Commercial
+Use.
+
+3. Prohibition of Commercial Use and Commercial Licensing
+
+Commercial Use of the Software or any Derivative Work is NOT permitted under
+this License. You may NOT use the Software or create, distribute, or operate
+commercial products or commercial services based on the Software without prior
+written authorization and a separate commercial license agreement executed with
+the Author.
+
+To request a commercial license, contact the Author at:
+  v4agent.kimono533@8shield.net
+
+4. Mandatory Attribution and Academic Citation
+
+For any Academic and Non-Commercial Use, academic project, software release,
+benchmark, presentation, thesis, preprint, or publication that uses, builds
+upon, or modifies this Software, you MUST:
+  (a) Retain this LICENSE file and the NOTICE file intact in all copies and
+      Derivative Works, and clearly state any modifications you made;
+  (b) Attribute and formally cite Júlio Fábio de O. Chagas and the v4agent and
+      v4stream platform using the citation metadata provided in CITATION.cff
+      and README.md; and
+  (c) Attribute and formally cite the underlying v4zip compression engine
+      (https://github.com/michelyamagishi/v4zip) and its foundational work by
+      Michel Eduardo Beleza Yamagishi: "Mathematical Grammar of Biology",
+      Springer International Publishing, SpringerBriefs in Mathematics, 2017,
+      DOI 10.1007/978-3-319-62689-5.
+
+5. Third-Party Components
+
+This Software interfaces with and depends upon upstream v4zip (licensed under
+the MIT License) and other third-party open-source libraries. Those components
+remain governed by their respective licenses as identified in NOTICE and their
+upstream repositories. This License does not restrict any rights separately
+granted to you by upstream v4zip or third-party licenses over those standalone
+components.
+
+6. Termination
+
+Your rights under this License terminate automatically and immediately without
+notice if you fail to comply with any term or condition of this License,
+including engaging in unauthorized Commercial Use or omitting required
+attribution and academic citation. Upon termination, you must cease all use and
+distribution of the Software and Derivative Works unless you obtain a separate
+written license from the Author.
+
+7. Disclaimer of Warranty and Limitation of Liability
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, TITLE, AND NONINFRINGEMENT. IN NO EVENT SHALL
+THE AUTHOR OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM,
+OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

@@ -2,7 +2,8 @@
 name = "v4stream"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+authors.workspace = true
+license-file.workspace = true
 
 [dependencies]
 v4proto = { path = "../v4proto" }

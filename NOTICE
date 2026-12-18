@@ -1,0 +1,40 @@
+NOTICE
+
+v4agent and v4stream Platform
+Copyright (c) 2026 Júlio Fábio de O. Chagas. All rights reserved.
+
+This software is licensed under the v4agent and v4stream Academic and
+Non-Commercial Source-Available License v1.0 (see LICENSE). Academic use and
+academic derivative works are permitted free of charge with mandatory
+attribution and citation. Commercial use or commercial products require prior
+written authorization and a separate commercial license from the author:
+
+  Author: Júlio Fábio de O. Chagas
+  Commercial licensing: v4agent.kimono533@8shield.net
+
+--------------------------------------------------------------------------------
+Underlying Compression Engine Attribution
+--------------------------------------------------------------------------------
+
+This software builds on the v4zip Klein four-group (V4) ontological compression
+engine, which remains governed by its own upstream MIT License:
+
+  Engine: v4zip
+  Author: Michel Eduardo Beleza Yamagishi
+  Repository: https://github.com/michelyamagishi/v4zip
+  License: MIT License
+
+Foundational academic reference required alongside citations to this software:
+
+  Yamagishi, Michel Eduardo Beleza (2017).
+  Mathematical Grammar of Biology.
+  Springer International Publishing, SpringerBriefs in Mathematics.
+  DOI: 10.1007/978-3-319-62689-5
+  ISBN: 978-3-319-62689-5
+
+--------------------------------------------------------------------------------
+Third-Party Dependencies
+--------------------------------------------------------------------------------
+
+Rust crates, C/C++ libraries, and toolchain dependencies referenced by Cargo.toml
+and Cargo.lock remain subject to their respective upstream licenses.
