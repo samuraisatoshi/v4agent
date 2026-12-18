@@ -3,9 +3,11 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::process::ExitCode;
 
 use v4proto::read_footer_from_archive;
+use v4stream::chunker::TransparentReader;
 use v4stream::{
     compress_paired_fastq, compress_stream, decompress_paired_fastq, decompress_stream,
-    CompressOptions, FileRangeSource, HttpRangeSource, IndexedArchive, StreamError,
+    ByteRangeSource, CompressOptions, FileRangeSource, HttpRangeSource, IndexedArchive,
+    StreamDecoder, StreamEncoder, StreamError,
 };
 
 fn parse_size_arg(raw: &str) -> Result<usize, StreamError> {
@@ -60,6 +62,7 @@ fn run_cli() -> Result<(), StreamError> {
     let mut tag_filter: Option<(String, String)> = None;
     let mut opts = CompressOptions::default();
     let mut max_output = usize::MAX;
+    let mut streaming_mode = false;
 
     let mut i = 2usize;
     while i < args.len() {
@@ -114,6 +117,7 @@ fn run_cli() -> Result<(), StreamError> {
             }
             "--fastq" => opts.fastq = true,
             "--fast" => opts.fast_mode = true,
+            "--streaming" => streaming_mode = true,
             "-t" | "--threads" => {
                 i += 1;
                 let v = args.get(i).ok_or_else(|| {
@@ -156,73 +160,99 @@ fn run_cli() -> Result<(), StreamError> {
     match cmd {
         "compress" => {
             let reader = open_input(&input_path)?;
-            let writer = open_output(&output_path)?;
-            let _ = compress_stream(reader, writer, &opts)?;
+            let mut writer = open_output(&output_path)?;
+            if streaming_mode {
+                let mut tr = TransparentReader::new(reader)?;
+                let mut enc = StreamEncoder::new(opts)?;
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    let n = tr.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    enc.push(&buf[..n])?;
+                    let chunk = enc.pull();
+                    if !chunk.is_empty() {
+                        writer.write_all(&chunk)?;
+                    }
+                }
+                let tail = enc.finish()?;
+                if !tail.is_empty() {
+                    writer.write_all(&tail)?;
+                }
+                writer.flush()?;
+            } else {
+                let _ = compress_stream(reader, writer, &opts)?;
+            }
             Ok(())
         }
         "decompress" => {
-            let reader = open_input(&input_path)?;
-            let writer = open_output(&output_path)?;
-            let _ = decompress_stream(reader, writer, opts.threads, max_output)?;
+            let mut reader = open_input(&input_path)?;
+            let mut writer = open_output(&output_path)?;
+            if streaming_mode {
+                let mut dec = StreamDecoder::new(max_output);
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    let n = reader.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    dec.push(&buf[..n]);
+                    let out = dec.pull()?;
+                    if !out.is_empty() {
+                        writer.write_all(&out)?;
+                    }
+                }
+                let out = dec.pull()?;
+                if !out.is_empty() {
+                    writer.write_all(&out)?;
+                }
+                writer.flush()?;
+            } else {
+                let _ = decompress_stream(reader, writer, opts.threads, max_output)?;
+            }
             Ok(())
         }
         "inspect" => {
-            let mut reader = open_input(&input_path)?;
-            let mut data = Vec::new();
-            reader.read_to_end(&mut data)?;
-            let (_, footer) = read_footer_from_archive(&data)?;
-            let json = serde_json::to_string_pretty(&footer)
-                .map_err(|e| StreamError::Format(e.to_string()))?;
+            let json = if input_path == "-" {
+                let mut reader = open_input(&input_path)?;
+                let mut data = Vec::new();
+                reader.read_to_end(&mut data)?;
+                let (_, footer) = read_footer_from_archive(&data)?;
+                serde_json::to_string_pretty(&footer)
+            } else if input_path.starts_with("http://") || input_path.starts_with("https://") {
+                let archive = IndexedArchive::open(HttpRangeSource::connect(&input_path)?)?;
+                serde_json::to_string_pretty(archive.footer())
+            } else {
+                let archive = IndexedArchive::open(FileRangeSource::open(&input_path)?)?;
+                serde_json::to_string_pretty(archive.footer())
+            }
+            .map_err(|e| StreamError::Format(e.to_string()))?;
             println!("{json}");
             Ok(())
         }
         "query" | "slice" => {
             let is_slice = cmd == "slice";
-            let mut writer = open_output(&output_path)?;
-            let mut matched = Vec::new();
-            if input_path.starts_with("http://") {
+            let writer = open_output(&output_path)?;
+            if input_path.starts_with("http://") || input_path.starts_with("https://") {
                 let archive = IndexedArchive::open(HttpRangeSource::connect(&input_path)?)?;
-                let hits = if let Some(acc) = &accession_filter {
-                    archive.query_by_accession(acc)
-                } else if let Some((k, v)) = &tag_filter {
-                    archive.query_by_tag(k, v)
-                } else {
-                    archive.footer().records.iter().collect()
-                };
-                if is_slice {
-                    let idxs: Vec<u32> = hits.iter().map(|r| r.record_index).collect();
-                    let payload = archive.extract_records(&idxs)?;
-                    writer.write_all(&payload)?;
-                } else {
-                    for h in hits {
-                        matched.push(h.clone());
-                    }
-                }
+                execute_query_or_slice(
+                    archive,
+                    is_slice,
+                    accession_filter.as_deref(),
+                    tag_filter.as_ref(),
+                    writer,
+                )?;
             } else {
                 let archive = IndexedArchive::open(FileRangeSource::open(&input_path)?)?;
-                let hits = if let Some(acc) = &accession_filter {
-                    archive.query_by_accession(acc)
-                } else if let Some((k, v)) = &tag_filter {
-                    archive.query_by_tag(k, v)
-                } else {
-                    archive.footer().records.iter().collect()
-                };
-                if is_slice {
-                    let idxs: Vec<u32> = hits.iter().map(|r| r.record_index).collect();
-                    let payload = archive.extract_records(&idxs)?;
-                    writer.write_all(&payload)?;
-                } else {
-                    for h in hits {
-                        matched.push(h.clone());
-                    }
-                }
+                execute_query_or_slice(
+                    archive,
+                    is_slice,
+                    accession_filter.as_deref(),
+                    tag_filter.as_ref(),
+                    writer,
+                )?;
             }
-            if !is_slice {
-                let json = serde_json::to_string_pretty(&matched)
-                    .map_err(|e| StreamError::Format(e.to_string()))?;
-                writeln!(writer, "{json}")?;
-            }
-            writer.flush()?;
             Ok(())
         }
         "compress-paired" => {
@@ -247,6 +277,34 @@ fn run_cli() -> Result<(), StreamError> {
             "unknown command: {other}"
         ))),
     }
+}
+
+fn execute_query_or_slice<S: ByteRangeSource, W: Write>(
+    archive: IndexedArchive<S>,
+    is_slice: bool,
+    accession_filter: Option<&str>,
+    tag_filter: Option<&(String, String)>,
+    mut writer: W,
+) -> Result<(), StreamError> {
+    let hits = if let Some(acc) = accession_filter {
+        archive.query_by_accession(acc)
+    } else if let Some((k, v)) = tag_filter {
+        archive.query_by_tag(k, v)
+    } else {
+        archive.footer().records.iter().collect()
+    };
+    if is_slice {
+        let idxs: Vec<u32> = hits.iter().map(|r| r.record_index).collect();
+        let payload = archive.extract_records(&idxs)?;
+        writer.write_all(&payload)?;
+    } else {
+        let matched: Vec<_> = hits.into_iter().cloned().collect();
+        let json = serde_json::to_string_pretty(&matched)
+            .map_err(|e| StreamError::Format(e.to_string()))?;
+        writeln!(writer, "{json}")?;
+    }
+    writer.flush()?;
+    Ok(())
 }
 
 fn main() -> ExitCode {

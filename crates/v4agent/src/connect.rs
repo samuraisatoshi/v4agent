@@ -9,9 +9,11 @@ use v4proto::agent::v1::{QueryRequest, SlicePayloadFormat, SliceTicket, TagFilte
 use v4proto::encode_manifest_protojson;
 use v4stream::{FileRangeSource, HttpRangeSource};
 
+use crate::acp::AcpRouter;
 use crate::control::{current_unix_ms, resolve_archive_path, validate_ticket, ControlPlane};
 use crate::error::{AgentError, AgentErrorCode};
 use crate::grpc::{drive_slice_source, DataPlaneService};
+use crate::mcp::McpServer;
 
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
@@ -166,6 +168,16 @@ impl ConnectServer {
             body.extend_from_slice(&chunk[..n]);
         }
 
+        if method == "GET" && path == "/healthz" {
+            let payload = serde_json::json!({
+                "status": "ok",
+                "version": env!("CARGO_PKG_VERSION"),
+            })
+            .to_string();
+            return write_http_response(&mut socket, 200, "application/json", payload.as_bytes())
+                .await;
+        }
+
         if method != "POST" {
             return write_json_error(
                 &mut socket,
@@ -177,6 +189,45 @@ impl ConnectServer {
         }
 
         match path {
+            "/mcp" => {
+                let line = match std::str::from_utf8(&body) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return write_json_error(
+                            &mut socket,
+                            400,
+                            "invalid_argument",
+                            &e.to_string(),
+                        )
+                        .await;
+                    }
+                };
+                let mcp = McpServer::new((*self.control).clone());
+                match mcp.handle_line(line) {
+                    Some(resp) => {
+                        write_http_response(&mut socket, 200, "application/json", resp.as_bytes())
+                            .await
+                    }
+                    None => write_http_response(&mut socket, 202, "application/json", b"").await,
+                }
+            }
+            "/acp" => {
+                let text = match std::str::from_utf8(&body) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return write_json_error(
+                            &mut socket,
+                            400,
+                            "invalid_argument",
+                            &e.to_string(),
+                        )
+                        .await;
+                    }
+                };
+                let acp = AcpRouter::new((*self.control).clone());
+                let resp = acp.dispatch(text, current_unix_ms());
+                write_http_response(&mut socket, 200, "application/json", resp.as_bytes()).await
+            }
             "/v4proto.agent.v1.ControlPlane/Inspect" => {
                 let input: InspectInput = match serde_json::from_slice(&body) {
                     Ok(v) => v,
@@ -463,6 +514,7 @@ async fn write_http_response(
 ) -> Result<(), std::io::Error> {
     let reason = match status {
         200 => "OK",
+        202 => "Accepted",
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",

@@ -1,5 +1,7 @@
+use std::fs;
 use std::io::Write;
-use std::time::Instant;
+use std::process::Command;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -208,4 +210,95 @@ fn fast_mode_throughput_and_sha256_lossless() {
             "fast mode decode throughput {throughput_mb_s:.1} MB/s below 300 MB/s"
         );
     }
+}
+
+#[test]
+fn cli_streaming_inspect_query_and_slice() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("v4stream_cli_test_{}_{}", std::process::id(), nanos));
+    fs::create_dir_all(&dir).expect("mkdir");
+    let fasta_path = dir.join("input.fa");
+    let v4z_path = dir.join("archive.v4z");
+    let restored_path = dir.join("restored.fa");
+    let slice_path = dir.join("slice.fa");
+
+    let fasta = make_fasta_dataset(24, 512);
+    fs::write(&fasta_path, &fasta).expect("write fasta");
+
+    let bin = env!("CARGO_BIN_EXE_v4stream");
+    let cmp_out = Command::new(bin)
+        .args([
+            "compress",
+            "--streaming",
+            "--frame-size",
+            "4096",
+            "--keyframe-interval",
+            "4",
+            "-i",
+            fasta_path.to_str().unwrap(),
+            "-o",
+            v4z_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run compress --streaming");
+    assert!(
+        cmp_out.status.success(),
+        "compress failed: {}",
+        String::from_utf8_lossy(&cmp_out.stderr)
+    );
+
+    let inspect_out = Command::new(bin)
+        .args(["inspect", "-i", v4z_path.to_str().unwrap()])
+        .output()
+        .expect("run inspect");
+    assert!(inspect_out.status.success());
+    let footer_json: serde_json::Value =
+        serde_json::from_slice(&inspect_out.stdout).expect("parse inspect json");
+    assert_eq!(footer_json["records"].as_array().map(|a| a.len()), Some(24));
+
+    let query_out = Command::new(bin)
+        .args(["query", "-i", v4z_path.to_str().unwrap(), "--tag", "gene=GENE_00"])
+        .output()
+        .expect("run query");
+    assert!(query_out.status.success());
+    let hits_json: serde_json::Value =
+        serde_json::from_slice(&query_out.stdout).expect("parse query json");
+    assert_eq!(hits_json.as_array().map(|a| a.len()), Some(3));
+
+    let slice_out = Command::new(bin)
+        .args([
+            "slice",
+            "-i",
+            v4z_path.to_str().unwrap(),
+            "--tag",
+            "gene=GENE_00",
+            "-o",
+            slice_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run slice");
+    assert!(slice_out.status.success());
+    let sliced = fs::read_to_string(&slice_path).expect("read slice");
+    assert!(sliced.starts_with(">ACC_00000 [gene=GENE_00]"));
+    assert_eq!(sliced.matches('>').count(), 3);
+
+    let dec_out = Command::new(bin)
+        .args([
+            "decompress",
+            "--streaming",
+            "-i",
+            v4z_path.to_str().unwrap(),
+            "-o",
+            restored_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run decompress --streaming");
+    assert!(dec_out.status.success());
+    let restored = fs::read(&restored_path).expect("read restored");
+    assert_eq!(restored, fasta);
+
+    let _ = fs::remove_dir_all(&dir);
 }

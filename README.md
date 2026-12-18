@@ -1,32 +1,32 @@
-# v4agent & v4stream Platform
+# v4agent and v4stream Platform
 
-Rust workspace for streaming biological compression (`v4stream`, with a standalone **C99 ABI** for C/C++ applications and UNIX pipes) and an optional two-stage Protobuf/MCP/ACP agent gateway (`v4agent`), built on top of the [`v4zip`](https://github.com/michelyamagishi/v4zip) Klein four-group ($V_4$) ontological codec.
+This workspace builds a standalone streaming biological compression library (`v4stream` and C99 `v4stream-ffi`) and a two-stage agent gateway (`v4agent`). Both layers run on the [`v4zip`](https://github.com/michelyamagishi/v4zip) Klein four-group ontological codec.
 
 ---
 
-## Strict Acyclic Component Architecture
+## Strict Acyclic Architecture
 
-`v4stream` does **not** depend on `v4agent`, LLM libraries, or network servers. C applications, UNIX bioinformatics pipelines, and LLM agents consume only the layer they need:
+`v4zip` stays independent of `v4stream`. `v4stream`, `v4stream-ffi`, `v4proto`, and `v4zip-sys` stay independent of `v4agent`, `tokio`, `tonic`, and LLM libraries.
 
 ```mermaid
 flowchart TD
-    CAPP["Native C / C++ Application (links libv4stream + v4stream.h)"]
-    UNIX["UNIX Pipelines (stdin / stdout / .fastq.gz -> v4stream CLI)"]
-    AGENT["LLM & Scientific Agents (MCP / ACP -> Two-Stage .proto)"]
+    CAPP["Native C99 Application (libv4stream + v4stream.h)"]
+    UNIX["UNIX Pipelines (v4stream CLI + .gz/.zst)"]
+    AGENT["AI Agents (MCP / ACP / ConnectRPC / gRPC)"]
 
-    subgraph Layer2["Optional Agent Layer (crates/v4agent)"]
-        V4A["v4agent (Stage 1 ProtoJSON Control Plane + Stage 2 gRPC Data Plane)"]
+    subgraph Layer2["Optional Agent Gateway (crates/v4agent)"]
+        V4A["v4agent (Stage 1 Control Plane + Stage 2 Binary Data Plane)"]
     end
 
-    subgraph Layer1["Standalone Streaming & C-ABI Layer (Zero LLM / Network Deps)"]
-        FFI["crates/v4stream-ffi (libv4stream.a / .so / .dylib + C99 v4stream.h)"]
-        STR["crates/v4stream (Push/Pull Streaming, Multi-Thread Frames, 1-Hop Keyframes, .gz)"]
-        PRO["crates/v4proto (Parquet-Style Protobuf Footer Index & Slice Descriptors)"]
-        SYS["crates/v4zip-sys (In-Memory FFI to v4zip Format 5 Codec)"]
+    subgraph Layer1["Standalone Core Libraries (Zero tokio or LLM Dependencies)"]
+        FFI["crates/v4stream-ffi (ABI v2 libv4stream.a / .dylib / .so + v4stream.h)"]
+        STR["crates/v4stream (Streaming Engine, 1-Hop Keyframes, HTTPS Range)"]
+        PRO["crates/v4proto (Protobuf Footer Index and Slice Tickets)"]
+        SYS["crates/v4zip-sys (C++17 FFI to v4zip Format 5)"]
     end
 
-    subgraph Layer0["Upstream Codec Component (../v4zip)"]
-        V4Z["v4zip (C++17 + Metal / CUDA / Vulkan Klein V4 & Ontological Codec)"]
+    subgraph Layer0["Upstream Codec Component"]
+        V4Z["v4zip (C++17 Klein V4 Ontological Codec)"]
     end
 
     CAPP --> FFI
@@ -44,10 +44,41 @@ flowchart TD
 
 ## Workspace Crates
 
-| Crate | Artifacts | Purpose |
+| Crate | Artifacts | Responsibility |
 |---|---|---|
-| `crates/v4proto` | Rust lib | Pure binary `proto3` definitions for the Parquet-style `.v4z` footer index and slice tickets (no `tokio`/`tonic` required). |
-| `crates/v4zip-sys` | Rust FFI lib | Compiles and binds `v4zip` frame compression, header inspection, and frame decompression in memory. |
-| `crates/v4stream` | `v4stream` CLI + Rust lib | Streaming encoder/decoder (`stdin`/`stdout`, `.gz`, parallel frame pool, `1-hop` founder keyframes, `HTTP Range` slice reader). Zero `v4agent` dependency. |
-| `crates/v4stream-ffi` | `libv4stream.a`, `libv4stream.so`/`.dylib`, `include/v4stream.h` | Standalone `zlib`/`zstd`-style **C99 streaming API** (`v4stream_encoder_push`, `v4stream_decoder_pull`, `v4stream_slice_read`) for direct linking into C programs. |
-| `crates/v4agent` | `v4agent` daemon | Optional **MCP** and **ACP** server implementing the two-stage protocol (`Stage 1` ProtoJSON descriptor + ontological diff; `Stage 2` binary `gRPC`/`ConnectRPC` payload stream). |
+| `crates/v4proto` | Rust lib | Defines binary `proto3` footer index messages and slice contracts. |
+| `crates/v4zip-sys` | Rust FFI lib | Binds `v4zip` Format 5 compression, inspection, and compact founder encoding. |
+| `crates/v4stream` | `v4stream` CLI + Rust lib | Compresses, decompresses, queries, and extracts slices over pipes, files, and HTTPS. |
+| `crates/v4stream-ffi` | `libv4stream` + `v4stream.h` | Exports constant-memory ABI v2 push and pull C99 streaming functions. |
+| `crates/v4agent` | `v4agent` daemon | Serves HTTP `GET /healthz`, `POST /mcp`, `POST /acp`, `ConnectRPC`, and `gRPC`. |
+
+---
+
+## Quick CLI Commands
+
+Run standalone streaming compression, seekable footer inspection, and unified HTTP gateway serving directly from Cargo binaries:
+
+```bash
+v4stream compress --streaming -i reads.fa.gz -o reads.v4z
+v4stream decompress --streaming -i reads.v4z -o restored.fa
+v4stream inspect -i https://example.org/reads.v4z
+v4stream slice -i https://example.org/reads.v4z --tag gene=TP53 -o tp53.fa
+v4agent serve --bind 127.0.0.1:8080
+v4agent mcp-stdio
+v4agent grpc --bind 127.0.0.1:50051
+v4agent benchmark --size-mb 32
+```
+
+---
+
+## Performance and Formal Verification Highlights
+
+| Metric | Measured Value | Target |
+|---|---|---|
+| Combined `32` MiB peak RSS reduction (`v0.2.0`) | `74.8%` | `v4zip-sys` compact index |
+| Format 5 encode throughput (`v0.2.0`) | `32.41` MB/s | `v4stream` `1-hop` |
+| Fast mode (`--fast`) decode throughput | `376.87` MB/s | `V4ZFAST1` `zstd` |
+| Stage 1 context token reduction | `99.86%` | `ProtoJSON` manifest |
+| `SPOCK` unbounded induction proofs | `156/156` obligations | `spec/*.spock` |
+
+See [benchmarks-v4agent.md](file:///Users/jfoc/Development/v4agent/docs/benchmarks-v4agent.md) for the full `v0.1.0` vs `v0.2.0` comparison tables.

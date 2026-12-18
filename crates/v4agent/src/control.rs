@@ -208,6 +208,7 @@ pub fn validate_ticket(ticket: &SliceTicket, now_ms: u64) -> Result<(), AgentErr
     Ok(())
 }
 
+#[derive(Debug, Clone)]
 pub struct ControlPlane {
     limits: ControlLimits,
 }

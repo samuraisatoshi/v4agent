@@ -232,7 +232,7 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    if args.len() >= 2 && args[1] == "connect" {
+    if args.len() >= 2 && (args[1] == "connect" || args[1] == "serve") {
         let mut bind = "127.0.0.1:8080".to_string();
         let mut i = 2usize;
         while i < args.len() {

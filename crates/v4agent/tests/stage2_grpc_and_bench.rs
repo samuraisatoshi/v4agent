@@ -339,3 +339,171 @@ async fn connectrpc_stage1_and_binary_stage2_stream() {
 
     handle.abort();
 }
+
+async fn http_request(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+) -> (u16, String, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect gateway");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await.expect("write head");
+    if !body.is_empty() {
+        stream.write_all(body).await.expect("write body");
+    }
+    stream.flush().await.expect("flush");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.expect("read resp");
+    let hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("http head end");
+    let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]);
+    let mut lines = hdr_str.split("\r\n");
+    let status_line = lines.next().expect("status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse()
+        .expect("parse status");
+    let mut resp_ct = String::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-type") {
+                resp_ct = v.trim().to_ascii_lowercase();
+            }
+        }
+    }
+    (status, resp_ct, raw[hdr_end + 4..].to_vec())
+}
+
+#[tokio::test]
+async fn unified_http_gateway_health_mcp_acp_and_stage2_stream() {
+    let tmp = TempDirGuard::new("v4agent_unified_gateway");
+    let archive_path = tmp.path.join("gateway.v4z");
+    let (full_fasta, expected_tp53) = generate_fasta(40, 1024);
+    let mut archive_bytes = Vec::new();
+    let opts = CompressOptions {
+        fastq: false,
+        fast_mode: false,
+        threads: 2,
+        frame_size_bytes: 8 * 1024,
+        keyframe_interval: 4,
+    };
+    compress_stream(full_fasta.as_slice(), &mut archive_bytes, &opts).expect("compress");
+    fs::write(&archive_path, &archive_bytes).expect("write");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = ConnectServer::new(
+        ControlPlane::new(ControlLimits {
+            max_records: 10_000,
+            max_decoded_bytes: 32 * 1024 * 1024,
+            max_response_bytes: 4 * 1024 * 1024,
+            ticket_ttl_ms: 120_000,
+        }),
+        DataPlaneService::with_chunk_bytes(2048),
+    );
+    let handle = tokio::spawn(async move {
+        let _ = srv.serve_with_incoming(listener).await;
+    });
+
+    let (st, _, health_body) = http_request(addr, "GET", "/healthz", "application/json", b"").await;
+    assert_eq!(st, 200);
+    let health_json: serde_json::Value = serde_json::from_slice(&health_body).expect("health json");
+    assert_eq!(health_json["status"], "ok");
+
+    let init_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {}
+    })
+    .to_string();
+    let (st, _, init_body) =
+        http_request(addr, "POST", "/mcp", "application/json", init_req.as_bytes()).await;
+    assert_eq!(st, 200);
+    let init_json: serde_json::Value = serde_json::from_slice(&init_body).expect("init json");
+    assert_eq!(init_json["result"]["serverInfo"]["name"], "v4agent");
+
+    let acp_req = serde_json::json!({
+        "requestId": "acp-http-1",
+        "action": "inspect",
+        "arguments": {
+            "archiveUri": archive_path.to_string_lossy()
+        }
+    })
+    .to_string();
+    let (st, _, acp_body) =
+        http_request(addr, "POST", "/acp", "application/json", acp_req.as_bytes()).await;
+    assert_eq!(st, 200);
+    let acp_json: serde_json::Value = serde_json::from_slice(&acp_body).expect("acp json");
+    assert_eq!(acp_json["status"], "ok");
+    assert_eq!(acp_json["payload"]["recordCount"], 40);
+
+    let mcp_call = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "issue_slice_ticket",
+            "arguments": {
+                "archiveUri": archive_path.to_string_lossy(),
+                "tagFilters": [{"key": "gene", "value": "TP53"}],
+                "preferredFormat": "DECODED_FASTA",
+                "includeOntologyDiff": true
+            }
+        }
+    })
+    .to_string();
+    let (st, _, call_body) =
+        http_request(addr, "POST", "/mcp", "application/json", mcp_call.as_bytes()).await;
+    assert_eq!(st, 200);
+    let call_json: serde_json::Value = serde_json::from_slice(&call_body).expect("mcp call json");
+    let manifest_str = call_json["result"]["content"][0]["text"]
+        .as_str()
+        .expect("protojson text");
+    let manifest: SliceManifest = serde_json::from_str(manifest_str).expect("manifest");
+    let ticket = manifest.slice_ticket.expect("ticket from mcp");
+
+    let encoded_ticket = ticket.encode_to_vec();
+    let mut connect_req = Vec::with_capacity(5 + encoded_ticket.len());
+    connect_req.push(0x00u8);
+    connect_req.extend_from_slice(&(encoded_ticket.len() as u32).to_be_bytes());
+    connect_req.extend_from_slice(&encoded_ticket);
+
+    let (st, ct, framed) = post_connect_http(
+        addr,
+        "/v4proto.agent.v1.V4AgentDataPlane/StreamSlice",
+        "application/connect+proto",
+        &connect_req,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(ct.starts_with("application/connect+proto"));
+
+    let mut pos = 0usize;
+    let mut reassembled = Vec::new();
+    while pos < framed.len() {
+        let flags = framed[pos];
+        let len = u32::from_be_bytes([
+            framed[pos + 1],
+            framed[pos + 2],
+            framed[pos + 3],
+            framed[pos + 4],
+        ]) as usize;
+        let payload = &framed[pos + 5..pos + 5 + len];
+        pos += 5 + len;
+        if flags & 0x02 == 0 {
+            let chunk = SliceChunk::decode(payload).expect("decode chunk");
+            verify_slice_chunk(&chunk).expect("verify chunk");
+            reassembled.extend_from_slice(&chunk.payload);
+        }
+    }
+    assert_eq!(reassembled, expected_tp53);
+
+    handle.abort();
+}
