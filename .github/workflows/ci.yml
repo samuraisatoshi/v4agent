@@ -18,39 +18,49 @@ env:
 
 jobs:
   verify:
-    runs-on: macos-14
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout v4agent
         uses: actions/checkout@v4
         with:
           path: v4agent
 
-      - name: Checkout sibling v4zip codec
+      - name: Checkout upstream v4zip codec
         uses: actions/checkout@v4
         with:
           repository: michelyamagishi/v4zip
           path: v4zip
-        continue-on-error: true
+
+      - name: Select v4zip 3.2 dual-profile branch when PR #3 is not yet on main
+        run: |
+          if [ ! -f "${{ github.workspace }}/v4zip/include/v4zip/ontology/decoded_founder_store.hpp" ]; then
+            git -C "${{ github.workspace }}/v4zip" fetch origin feat/v3.2-ontological-gpu --depth=1
+            git -C "${{ github.workspace }}/v4zip" checkout FETCH_HEAD
+          fi
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install native dependencies
-        run: brew install zstd ripgrep
-
-      - name: Configure V4ZIP_ROOT
         run: |
-          if [ -d "${{ github.workspace }}/v4zip" ]; then
-            echo "V4ZIP_ROOT=${{ github.workspace }}/v4zip" >> "$GITHUB_ENV"
-          elif [ -n "${{ vars.V4ZIP_ROOT }}" ]; then
-            echo "V4ZIP_ROOT=${{ vars.V4ZIP_ROOT }}" >> "$GITHUB_ENV"
-          fi
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake libzstd-dev pkg-config protobuf-compiler ripgrep z3
+
+      - name: Build upstream v4zip CLI binary for parity tests
+        run: |
+          cmake -S "${{ github.workspace }}/v4zip" -B "${{ github.workspace }}/v4zip/build" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "${{ github.workspace }}/v4zip/build" --parallel --target v4zip
+
+      - name: Configure v4zip paths
+        run: |
+          echo "V4ZIP_SRC_DIR=${{ github.workspace }}/v4zip" >> "$GITHUB_ENV"
+          echo "V4ZIP_BIN=${{ github.workspace }}/v4zip/build/v4zip" >> "$GITHUB_ENV"
 
       - name: Verify acyclic dependencies
         working-directory: v4agent
         run: |
-          for pkg in v4proto v4stream v4stream-ffi; do
-            if cargo tree -p "$pkg" | grep -Eq 'tokio|tonic|v4agent'; then
+          for pkg in v4proto v4zip-sys v4stream v4stream-ffi; do
+            if cargo tree -p "$pkg" --prefix none | awk '{print $1}' | grep -Eq '^(tokio|tonic|v4agent)$'; then
               echo "Forbidden dependency detected in $pkg"
               exit 1
             fi
@@ -78,11 +88,17 @@ jobs:
         working-directory: v4agent
         run: cargo test --release -p v4stream --test streaming_tests fast_mode_throughput_and_sha256_lossless
 
+      - name: Cache spock binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/spock
+          key: spock-cli-linux-v1-${{ runner.arch }}
+
       - name: Install and run SPOCK formal verification
         working-directory: v4agent
         run: |
           if ! command -v spock >/dev/null 2>&1; then
-            cargo install spock --locked
+            cargo install spock-cli --locked
           fi
           spock lint spec/
           spock check spec/
