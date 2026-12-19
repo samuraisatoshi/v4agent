@@ -33,7 +33,7 @@ flowchart TD
     end
 
     subgraph Layer1["Standalone Core Libraries (Zero tokio or LLM Dependencies)"]
-        FFI["crates/v4stream-ffi (ABI v2 libv4stream.a / .dylib / .so + v4stream.h)"]
+        FFI["crates/v4stream-ffi (ABI v3 libv4stream.a / .dylib / .so + v4stream.h)"]
         STR["crates/v4stream (Streaming Engine, 1-Hop Keyframes, HTTPS Range)"]
         PRO["crates/v4proto (Protobuf Footer Index and Slice Tickets)"]
         SYS["crates/v4zip-sys (C++17 FFI to v4zip Format 5)"]
@@ -63,7 +63,7 @@ flowchart TD
 | `crates/v4proto` | Rust lib | Defines binary `proto3` footer index messages and slice contracts. |
 | `crates/v4zip-sys` | Rust FFI lib | Binds `v4zip` Format 5 compression, inspection, and compact founder encoding. |
 | `crates/v4stream` | `v4stream` CLI + Rust lib | Compresses, decompresses, queries, and extracts slices over pipes, files, and HTTPS. |
-| `crates/v4stream-ffi` | `libv4stream` + `v4stream.h` | Exports constant-memory ABI v2 push and pull C99 streaming functions. |
+| `crates/v4stream-ffi` | `libv4stream` + `v4stream.h` | Exports constant-memory ABI v3 push and pull C99 streaming functions and direct frame reads. |
 | `crates/v4agent` | `v4agent` daemon | Serves HTTP `GET /healthz`, `POST /mcp`, `POST /acp`, `ConnectRPC`, and `gRPC`. |
 
 ---
@@ -73,10 +73,10 @@ flowchart TD
 Run standalone streaming compression, seekable footer inspection, and unified HTTP gateway serving directly from Cargo binaries:
 
 ```bash
-v4stream compress --streaming -i reads.fa.gz -o reads.v4z
-v4stream decompress --streaming -i reads.v4z -o restored.fa
-v4stream inspect -i https://example.org/reads.v4z
-v4stream slice -i https://example.org/reads.v4z --tag gene=TP53 -o tp53.fa
+v4stream compress --profile stream-optimized -i reads.fa -o reads.v4z
+v4stream decompress -i reads.v4z -o restored.fa
+v4stream inspect -i reads.v4z
+v4stream slice -i reads.v4z --tag gene=TP53 -o tp53.fa
 v4agent serve --bind 127.0.0.1:8080
 v4agent mcp-stdio
 v4agent grpc --bind 127.0.0.1:50051
@@ -89,13 +89,13 @@ v4agent benchmark --size-mb 32
 
 | Metric | Measured Value | Target |
 |---|---|---|
-| Combined `32` MiB peak RSS reduction (`v0.2.0`) | `74.8%` | `v4zip-sys` compact index |
-| Format 5 encode throughput (`v0.2.0`) | `32.41` MB/s | `v4stream` `1-hop` |
-| Fast mode (`--fast`) decode throughput | `376.87` MB/s | `V4ZFAST1` `zstd` |
-| Stage 1 context token reduction | `99.86%` | `ProtoJSON` manifest |
-| `SPOCK` unbounded induction proofs | `156/156` obligations | `spec/*.spock` |
+| `GRCz11` (`1.70 GB`) `max-compression` ratio | `4.223x` | Default Format 5 |
+| `GRCz11` (`1.70 GB`) `stream-optimized` ratio | `4.037x` | Smaller than `xz -6` / `zstd -19` |
+| `stream-optimized` `1 MiB` founder block read | `4.12 ms` | Direct `O(1)` seek |
+| Stage 1 context token reduction | `> 99.9%` | `ProtoJSON` manifest |
+| `SPOCK` unbounded induction proofs | `PASS` | `spec/*.spock` (`z3`) |
 
-See [benchmarks-v4agent.md](file:///Users/jfoc/Development/v4agent/docs/benchmarks-v4agent.md) for the full `v0.1.0` vs `v0.2.0` comparison tables.
+See [docs/benchmark-real-1.5gb-and-antithesis.md](docs/benchmark-real-1.5gb-and-antithesis.md) for the full `GRCz11` benchmark report and adversarial review.
 
 ---
 
@@ -120,7 +120,7 @@ If you use `v4agent` or `v4stream` in academic projects or derivative research, 
 @software{chagas2026v4agent,
   author  = {Chagas, J{\'u}lio F{\'a}bio de O.},
   title   = {v4agent and v4stream: Streaming Biological Compression and Agent Gateway Platform},
-  version = {0.4.0},
+  version = {0.1.0},
   year    = {2026},
   url     = {https://github.com/samuraisatoshi/v4agent},
   note    = {Built on the v4zip Klein four-group ontological codec}

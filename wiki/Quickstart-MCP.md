@@ -6,7 +6,7 @@ This guide shows how to compress local genomic archives and connect `v4agent` to
 
 ## 1. Build the Local Binaries
 
-Build the workspace once in release mode. Ensure `zstd` and the sibling [`v4zip`](https://github.com/michelyamagishi/v4zip) repository are available (set `V4ZIP_ROOT` if `v4zip` lives outside the parent directory).
+Build the workspace once in release mode. Ensure `zstd` and the sibling [`v4zip`](https://github.com/michelyamagishi/v4zip) repository are available (set `V4ZIP_SRC_DIR` if `v4zip` lives outside the parent directory). While `v4zip` PR #3 remains open, checkout `feat/v3.2-ontological-gpu` in the sibling `v4zip` clone (`git -C ../v4zip checkout feat/v3.2-ontological-gpu`).
 
 ```sh
 cargo build --release --workspace
