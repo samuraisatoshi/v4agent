@@ -1,4 +1,4 @@
-# Workbench Integrations (MCP, ACP, and Multi-Channel Bots)
+# Workbench Integrations (MCP and ACP)
 
 This guide helps researchers and lab scientists connect `v4agent` and `v4stream` to everyday AI workbenches without deep DevOps setup. Every configuration below keeps your raw `.v4z` genomic files on local storage.
 
@@ -10,8 +10,8 @@ Pick the single mode that matches your workbench:
 
 | Workbench / Use Case | Mode | Command | Network Port |
 | :--- | :--- | :--- | :--- |
-| Claude Desktop, Claude Code, Codex, OpenCode, Antigravity, Cursor | Local `stdio` MCP | `v4agent mcp-stdio` | None |
-| Multi-agent workflows, OpenClaw/Grok bots, ACP scripts, ConnectRPC | Local HTTP gateway | `v4agent serve --bind 127.0.0.1:8080` | `8080` (localhost) |
+| Claude Desktop, Claude Code, Codex, OpenCode, Antigravity (Desktop & `agy` CLI), Cursor | Local `stdio` MCP | `v4agent mcp-stdio` | None |
+| ACP orchestrators, xAI Grok clients, notebooks, local HTTP MCP | Local HTTP gateway | `v4agent serve --bind 127.0.0.1:8080` | `8080` (localhost) |
 | Dedicated binary DNA streaming to scientific scripts | gRPC data plane | `v4agent grpc --bind 127.0.0.1:50051` | `50051` (localhost) |
 
 > **Tip for first-time users:** Start with `v4agent mcp-stdio`. It opens zero network ports and launches automatically when your AI app opens.
@@ -109,9 +109,22 @@ Add `v4agent` under `mcp.servers` in `~/.config/opencode/opencode.jsonc` (global
 }
 ```
 
-### Google Antigravity
+### Google Antigravity (Desktop and `agy` CLI)
 
-Add `v4agent` to `~/.gemini/antigravity/mcp_config.json` and reload the MCP pane:
+For **Antigravity CLI (`agy`)**, register `v4agent` directly over local `stdio` MCP:
+
+```sh
+agy mcp add v4agent /ABSOLUTE/PATH/TO/v4agent mcp-stdio
+agy mcp list
+```
+
+To connect `agy` to a running `v4agent serve --bind 127.0.0.1:8080` HTTP gateway instead:
+
+```sh
+agy mcp add v4agent-http http://127.0.0.1:8080/mcp
+```
+
+For **Antigravity Desktop**, add `v4agent` to `~/.gemini/antigravity/mcp_config.json` and reload the MCP pane:
 
 ```json
 {
@@ -143,7 +156,7 @@ Add `v4agent` to `~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (project ro
 
 ## 3. ACP Integration (`POST /acp`) for Multi-Agent Orchestrators
 
-The Agent Communication Protocol (ACP) endpoint lets orchestrators, notebooks, or custom scientific bots invoke the exact same four Stage-1 tools using simple JSON envelopes.
+The Agent Communication Protocol (ACP) endpoint lets orchestrators, notebooks, or custom scientific agents invoke the exact same four Stage-1 tools using simple JSON envelopes.
 
 Start the local HTTP gateway:
 
@@ -167,63 +180,39 @@ Supported `action` values match MCP tool names exactly: `inspect`, `search_heade
 
 ---
 
-## 4. xAI Grok and OpenClaw (Clawdbot) as a Multimedia Research Interface
+## 4. xAI Grok (MCP and ACP Integration)
 
-Scientists can pair **xAI Grok** with **OpenClaw** (formerly Clawdbot) to query local `.v4z` archives from chat, voice, or mobile channels (Telegram, WhatsApp, Slack, or Discord). Your raw DNA stays strictly on local storage while chat channels carry only concise metadata, evaluation tables, and signed slice tickets.
+`v4agent` exposes only `MCP`, `ACP`, `ConnectRPC`, and `gRPC` protocol endpoints. It includes no built-in messaging or chat-platform connectors.
+
+Connect any xAI Grok client, agent, or build workflow to Stage-1 metadata while keeping raw `.v4z` archives strictly on local storage:
 
 ```mermaid
 flowchart LR
-    CH["Chat / Voice / Mobile (Telegram, WhatsApp, Slack, Discord)"]
-    BOT["OpenClaw + xAI Grok"]
+    GROK["xAI Grok Client / Agent"]
     V4A["v4agent Stage 1 (MCP / ACP)"]
     IDX["Local .v4z Footer Index"]
     PIPE["Stage 2 Local Pipeline (v4stream / gRPC / C99)"]
 
-    CH --> BOT
-    BOT --> V4A
+    GROK --> V4A
     V4A --> IDX
-    BOT -->|"Compact summary + ticket"| CH
-    BOT -->|"Trigger local extraction"| PIPE
+    V4A -->|"Compact metadata + SliceTicket"| GROK
+    GROK -->|"Pass ticket locally"| PIPE
 ```
 
-### Option A: OpenClaw with Local `stdio` or HTTP MCP (Recommended)
+### Option A: Local HTTP MCP or ACP (`v4agent serve`)
 
-Configure `v4agent` inside OpenClaw `mcp.servers`. Use `stdio` when OpenClaw runs on the same workstation as your genomes:
+Start the local gateway when your Grok agent or build script runs on the same machine:
 
-```json
-{
-  "mcp": {
-    "servers": {
-      "v4agent-local": {
-        "transport": "stdio",
-        "command": "/ABSOLUTE/PATH/TO/v4agent",
-        "args": ["mcp-stdio"],
-        "enabled": true
-      }
-    }
-  }
-}
+```sh
+./target/release/v4agent serve --bind 127.0.0.1:8080
 ```
 
-If OpenClaw runs in a local container or separate process, start `v4agent serve --bind 127.0.0.1:8080` and connect via `streamable-http`:
+- Point MCP-compatible clients to `http://127.0.0.1:8080/mcp`.
+- Point ACP-compatible orchestrators to `http://127.0.0.1:8080/acp`.
 
-```json
-{
-  "mcp": {
-    "servers": {
-      "v4agent-http": {
-        "transport": "streamable-http",
-        "url": "http://127.0.0.1:8080/mcp",
-        "enabled": true
-      }
-    }
-  }
-}
-```
+### Option B: xAI SDK Remote MCP Connector
 
-### Option B: xAI Grok SDK Remote MCP Connector
-
-When calling Grok directly through the xAI SDK, pass `v4agent` as a remote MCP tool:
+When calling Grok through the xAI SDK, pass `v4agent` as an MCP tool:
 
 ```typescript
 const response = await xai.chat.completions.create({
@@ -268,4 +257,4 @@ curl -sS -X POST http://127.0.0.1:8080/acp \
 - **Relative binary path:** Always use the full absolute path to `v4agent` in JSON and TOML configs.
 - **Wrong argument name:** Use camelCase JSON keys (`archiveUri`, `tagFilters`, `preferredFormat`, `requestId`).
 - **Missing executable permission:** Run `chmod +x /ABSOLUTE/PATH/TO/v4agent` if you copied a prebuilt binary.
-- **Expecting raw sequences in chat:** Stage-1 MCP and ACP intentionally return metadata only; extract raw bases in Stage 2 using `v4stream slice` or `StreamSlice`.
+- **Expecting raw sequences in prompts:** Stage-1 MCP and ACP intentionally return metadata only; extract raw bases in Stage 2 using `v4stream slice` or `StreamSlice`.

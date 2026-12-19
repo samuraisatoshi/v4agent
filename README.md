@@ -106,7 +106,7 @@ Read the EN-US researcher wiki in [wiki/Home.md](wiki/Home.md) for local setup, 
 - [Home](wiki/Home.md) — Core two-stage concept and local-first architecture.
 - [Why It Matters](wiki/Why-It-Matters.md) — Token savings, direct compressed search, streaming concurrency, and plane separation.
 - [Quickstart MCP](wiki/Quickstart-MCP.md) — Connect `v4agent` to Claude Desktop, Claude Code CLI, Antigravity, and Cursor.
-- [Workbench Integrations](wiki/Workbench-Integrations.md) — Step-by-step MCP, ACP, Codex, OpenCode, Antigravity, Cursor, and Grok/OpenClaw setup.
+- [Workbench Integrations](wiki/Workbench-Integrations.md) — Step-by-step MCP and ACP setup for Claude, Codex, OpenCode, Antigravity (Desktop & `agy` CLI), Cursor, and xAI Grok.
 - [Protocol and Tools](wiki/Protocol-and-Tools.md) — Stage-1 MCP tools, ConnectRPC/gRPC routes, `SliceTicket`, and standalone `v4stream`.
 - [Choosing a Profile and Workflows](wiki/Choosing-a-Profile-and-Workflows.md) — `max-compression` vs `stream-optimized`, dataset ratios, and local recipes.
 
