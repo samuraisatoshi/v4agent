@@ -64,7 +64,7 @@ All primary workflows assume your `.v4z` archives stay on local storage: interna
 | [Home](Home.md) | Overview of the two-stage concept and local-first architecture. |
 | [Why It Matters](Why-It-Matters.md) | Token savings, direct compressed search, streaming memory scaling, and communication efficiency. |
 | [Quickstart MCP](Quickstart-MCP.md) | Setup guide for Claude Desktop, Claude Code CLI, Antigravity, Cursor, and end-to-end usage. |
-| [Workbench Integrations](Workbench-Integrations.md) | Scientist-friendly MCP, ACP, OpenAI Codex, OpenCode, Antigravity, Cursor, and xAI Grok/OpenClaw setup. |
+| [Workbench Integrations](Workbench-Integrations.md) | Scientist-friendly MCP and ACP setup for Claude, OpenAI Codex, OpenCode, Antigravity (Desktop & `agy` CLI), Cursor, and xAI Grok. |
 | [Protocol and Tools](Protocol-and-Tools.md) | Stage-1 MCP tool schemas, HTTP/ConnectRPC routes, gRPC data plane, and standalone `v4stream`. |
 | [Choosing a Profile and Workflows](Choosing-a-Profile-and-Workflows.md) | `max-compression` vs `stream-optimized`, biological ratio expectations, and local recipes. |
 
