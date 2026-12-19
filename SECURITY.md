@@ -6,8 +6,8 @@ Only the latest release on `main` and active release candidate branches (`rc/vX.
 
 | Version | Supported |
 | :--- | :--- |
-| `0.4.x` (`main`) | Yes |
-| `< 0.4.0` | No |
+| `0.1.x` (`main`) | Yes |
+| `< 0.1.0` | No |
 
 ## Reporting a Vulnerability
 
