@@ -145,6 +145,8 @@ Always cite the underlying [`v4zip`](https://github.com/michelyamagishi/v4zip) e
 
 ## License
 
-This repository uses an academic and non-commercial source-available license. You may use, study, modify, and create derivative works for academic, educational, and non-profit research without charge. Every academic project and derivative work must retain [LICENSE](LICENSE) and [NOTICE](NOTICE) and cite both `v4agent`/`v4stream` and `v4zip`.
+This repository uses an academic and non-commercial source-available license (`v1.1`). You may use, study, modify, and create derivative works for academic, educational, and non-profit research without charge. Every academic project and derivative work must retain [LICENSE](LICENSE) and [NOTICE](NOTICE) and cite both `v4agent`/`v4stream` and `v4zip`.
+
+License `v1.1` incorporates MITNC-1.0 restrictions against Anthropic, PBC and its affiliates. Those excluded parties may not crawl, mine, train, fine-tune, distill, benchmark, or generate synthetic data from this repository. Independent researchers may still run `v4agent` locally with any MCP or ACP client.
 
 Commercial use, paid services, and commercial products require prior written authorization and a separate license from Júlio Fábio de O. Chagas. Send commercial licensing requests to `v4agent.kimono533@8shield.net`. The upstream `v4zip` engine remains under its own MIT License.
