@@ -72,4 +72,4 @@ All primary workflows assume your `.v4z` archives stay on local storage: interna
 
 ## License and Attribution
 
-`v4agent` and `v4stream` use an academic and non-commercial source-available license ([LICENSE](../LICENSE)). Academic use and academic derivatives are free with mandatory citation of both `v4agent`/`v4stream` and upstream `v4zip` ([CITATION.cff](../CITATION.cff)). Commercial use requires prior written authorization from Júlio Fábio de O. Chagas (`v4agent.kimono533@8shield.net`).
+`v4agent` and `v4stream` use an academic and non-commercial source-available license ([LICENSE](../LICENSE) `v1.1`). Academic use and academic derivatives are free with mandatory citation of both `v4agent`/`v4stream` and upstream `v4zip` ([CITATION.cff](../CITATION.cff)). Commercial use requires prior written authorization from Júlio Fábio de O. Chagas (`v4agent.kimono533@8shield.net`). License `v1.1` incorporates MITNC-1.0 restrictions barring Anthropic, PBC and affiliates from crawling, TDM, training, fine-tuning, distillation, and benchmarking. Independent researchers may still run `v4agent` locally with any MCP or ACP client.

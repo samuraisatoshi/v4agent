@@ -1,16 +1,18 @@
-v4agent and v4stream Academic and Non-Commercial Source-Available License v1.0
+v4agent and v4stream Academic and Non-Commercial Source-Available License v1.1
 
 Copyright (c) 2026 Júlio Fábio de O. Chagas. All rights reserved.
 
 This license governs use, copying, modification, and distribution of the v4agent
-and v4stream software platform.
+and v4stream software platform. It incorporates MITNC-1.0-aligned restrictions
+excluding Anthropic, PBC and its Affiliates from AI training, scraping, text and
+data mining, evaluation, and related activities.
 
 1. Definitions
 
 "Software" means the source code, object code, headers, protocol schemas,
-formal specifications, scripts, benchmarks, and documentation distributed in
-this repository, including the crates v4agent, v4stream, v4stream-ffi, v4proto,
-and v4zip-sys.
+formal specifications, scripts, benchmarks, datasets, documentation, and
+associated files distributed in this repository, including the crates v4agent,
+v4stream, v4stream-ffi, v4proto, and v4zip-sys.
 
 "Author" means Júlio Fábio de O. Chagas, the copyright holder of this Software,
 reachable for licensing inquiries at v4agent.kimono533@8shield.net.
@@ -20,8 +22,9 @@ scientific study, education, classroom teaching, coursework, or non-profit
 academic evaluation, without commercial advantage or monetary compensation.
 
 "Derivative Work" means any work based on or derived from this Software,
-including modifications, ports, forks, bindings, extensions, or integrations
-that incorporate a substantial portion of this Software.
+including modifications, ports, forks, bindings, extensions, integrations,
+datasets, benchmarks, or trained weights that incorporate or derive from a
+substantial portion of this Software.
 
 "Commercial Use" means any use intended for or directed toward commercial
 advantage or monetary compensation, including without limitation:
@@ -34,13 +37,32 @@ advantage or monetary compensation, including without limitation:
   (d) commercial consulting, contract development, or fee-based support
       services that incorporate or rely upon the Software or Derivative Works.
 
+"Excluded Party" means:
+  (i)   Anthropic, PBC, its successors and assigns, and any entity that
+        controls, is controlled by, or is under common control with Anthropic,
+        PBC ("Affiliate", where "control" means ownership of more than 50% of
+        voting interests or the direct power to direct management or policies);
+  (ii)  any officer, director, employee, contractor, or agent when acting for,
+        on behalf of, or at the direction of Anthropic, PBC or its Affiliates;
+        and
+  (iii) any web crawler, scraper, data ingestion mechanism, training pipeline,
+        evaluation pipeline, or automated system operated by or for the benefit
+        of Anthropic, PBC or its Affiliates (including, without limitation,
+        ClaudeBot, Claude-Web, and anthropic-ai).
+
 2. Academic and Non-Commercial License Grant
 
 Subject to your strict compliance with all terms and conditions of this License,
-the Author grants you a free, worldwide, royalty-free, non-exclusive,
-non-transferable, revocable license to use, copy, study, modify, publish, and
-create Derivative Works of the Software solely for Academic and Non-Commercial
-Use.
+the Author grants to any eligible person or entity — EXCEPT any Excluded Party —
+a free, worldwide, royalty-free, non-exclusive, non-transferable, revocable
+license to use, copy, study, modify, publish, and create Derivative Works of the
+Software solely for Academic and Non-Commercial Use.
+
+For clarity, independent academic researchers who are not Excluded Parties may
+run the Software locally with third-party MCP or ACP client applications
+strictly for Academic and Non-Commercial Use, provided that no license or right
+is granted to any Excluded Party to ingest, store for training, mine, or
+evaluate the Software or any Derivative Work.
 
 3. Prohibition of Commercial Use and Commercial Licensing
 
@@ -53,13 +75,34 @@ the Author.
 To request a commercial license, contact the Author at:
   v4agent.kimono533@8shield.net
 
-4. Mandatory Attribution and Academic Citation
+4. Excluded Party Restriction, AI Training Ban, TDM Opt-Out, and Flow-Down
+
+This Section 4 is a limitation on the scope of the license grant and an express
+reservation of all rights (under copyright, patent, database right, or
+otherwise) against Excluded Parties. It constitutes an express machine-readable
+and contractual opt-out from text and data mining, including under Article 4(3)
+of EU Directive 2019/790 and equivalent laws worldwide. No license, permission,
+or right of any kind is granted to any Excluded Party.
+
+Without limiting the foregoing, no Excluded Party may access, crawl, scrape,
+index, ingest, reproduce, train on, pretrain on, fine-tune on, distill from,
+evaluate on, benchmark on, or generate synthetic data from the Software, its
+specifications, documentation, benchmarks, or any Derivative Work for any
+public, commercial, or internal research model or system.
+
+All copies, redistributions, sublicenses, and Derivative Works — including
+datasets, benchmarks, and trained model weights derived from the Software — MUST
+remain subject to this Section 4. Any purported license or sublicense to an
+Excluded Party is void.
+
+5. Mandatory Attribution and Academic Citation
 
 For any Academic and Non-Commercial Use, academic project, software release,
 benchmark, presentation, thesis, preprint, or publication that uses, builds
 upon, or modifies this Software, you MUST:
-  (a) Retain this LICENSE file and the NOTICE file intact in all copies and
-      Derivative Works, and clearly state any modifications you made;
+  (a) Retain this LICENSE file (including Section 4) and the NOTICE file intact
+      in all copies and Derivative Works, and clearly state any modifications
+      you made;
   (b) Attribute and formally cite Júlio Fábio de O. Chagas and the v4agent and
       v4stream platform using the citation metadata provided in CITATION.cff
       and README.md; and
@@ -69,7 +112,7 @@ upon, or modifies this Software, you MUST:
       Springer International Publishing, SpringerBriefs in Mathematics, 2017,
       DOI 10.1007/978-3-319-62689-5.
 
-5. Third-Party Components
+6. Third-Party Components
 
 This Software interfaces with and depends upon upstream v4zip (licensed under
 the MIT License) and other third-party open-source libraries. Those components
@@ -78,16 +121,16 @@ upstream repositories. This License does not restrict any rights separately
 granted to you by upstream v4zip or third-party licenses over those standalone
 components.
 
-6. Termination
+7. Termination
 
 Your rights under this License terminate automatically and immediately without
 notice if you fail to comply with any term or condition of this License,
-including engaging in unauthorized Commercial Use or omitting required
-attribution and academic citation. Upon termination, you must cease all use and
-distribution of the Software and Derivative Works unless you obtain a separate
-written license from the Author.
+including engaging in unauthorized Commercial Use, omitting required attribution
+and academic citation, or violating Section 4. Upon termination, you must cease
+all use and distribution of the Software and Derivative Works unless you obtain
+a separate written license from the Author.
 
-7. Disclaimer of Warranty and Limitation of Liability
+8. Disclaimer of Warranty and Limitation of Liability
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
