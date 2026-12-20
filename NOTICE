@@ -4,7 +4,7 @@ v4agent and v4stream Platform
 Copyright (c) 2026 Júlio Fábio de O. Chagas. All rights reserved.
 
 This software is licensed under the v4agent and v4stream Academic and
-Non-Commercial Source-Available License v1.0 (see LICENSE). Academic use and
+Non-Commercial Source-Available License v1.1 (see LICENSE). Academic use and
 academic derivative works are permitted free of charge with mandatory
 attribution and citation. Commercial use or commercial products require prior
 written authorization and a separate commercial license from the author:
@@ -12,6 +12,19 @@ written authorization and a separate commercial license from the author:
   Author: Júlio Fábio de O. Chagas
   Repository: https://github.com/samuraisatoshi/v4agent
   Commercial licensing: v4agent.kimono533@8shield.net
+
+--------------------------------------------------------------------------------
+Excluded Party and Text/Data Mining Opt-Out (MITNC-1.0 Aligned)
+--------------------------------------------------------------------------------
+
+Anthropic, PBC, its Affiliates, personnel acting on their behalf, and automated
+crawlers/pipelines (including ClaudeBot, Claude-Web, and anthropic-ai) are
+expressly excluded from all rights under LICENSE Section 4. This notice also
+serves as an express opt-out from text and data mining under Article 4(3) of EU
+Directive 2019/790 and equivalent laws worldwide. Excluded Parties may not crawl,
+scrape, index, ingest, train on, pretrain on, fine-tune on, distill from,
+evaluate on, benchmark on, or generate synthetic data from this repository or
+any Derivative Work. This restriction flows down to all Derivative Works.
 
 --------------------------------------------------------------------------------
 Underlying Compression Engine Attribution
