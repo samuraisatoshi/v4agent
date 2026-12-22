@@ -189,6 +189,7 @@ fn acp_handoff_ticket_determinism_and_typed_errors() {
         preferred_format: SlicePayloadFormat::DecodedFasta as i32,
         include_ontology_diff: true,
         frame_indices: Vec::new(),
+        regions: Vec::new(),
     };
 
     let fixed_now = 1_700_000_000_000u64;

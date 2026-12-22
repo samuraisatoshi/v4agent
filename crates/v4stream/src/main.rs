@@ -6,8 +6,9 @@ use v4proto::read_footer_from_archive;
 use v4stream::chunker::TransparentReader;
 use v4stream::{
     compress_paired_fastq, compress_stream, decompress_paired_fastq, decompress_stream,
-    diff_indexed_archives, ByteRangeSource, CompressOptions, CompressionProfile, DiffOptions,
-    FileRangeSource, HttpRangeSource, IndexedArchive, StreamDecoder, StreamEncoder, StreamError,
+    diff_indexed_archives, parse_bed_regions, ByteRangeSource, CompressOptions, CompressionProfile,
+    DiffOptions, FileRangeSource, GenomicRegion, HttpRangeSource, IndexedArchive, StreamDecoder,
+    StreamEncoder, StreamError,
 };
 
 fn parse_size_arg(raw: &str) -> Result<usize, StreamError> {
@@ -61,6 +62,8 @@ fn run_cli() -> Result<(), StreamError> {
     let mut accession_filter: Option<String> = None;
     let mut tag_filter: Option<(String, String)> = None;
     let mut frame_filter: Vec<u32> = Vec::new();
+    let mut region_filters: Vec<GenomicRegion> = Vec::new();
+    let mut bed_path: Option<String> = None;
     let mut opts = CompressOptions::default();
     let mut max_output = usize::MAX;
     let mut streaming_mode = false;
@@ -131,6 +134,21 @@ fn run_cli() -> Result<(), StreamError> {
                     .parse()
                     .map_err(|_| StreamError::InvalidArgument(format!("invalid frame: {v}")))?;
                 frame_filter.push(idx);
+            }
+            "--region" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| StreamError::InvalidArgument("missing --region value".to_string()))?;
+                region_filters.push(GenomicRegion::parse(v)?);
+            }
+            "--bed" => {
+                i += 1;
+                bed_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| StreamError::InvalidArgument("missing --bed value".to_string()))?
+                        .clone(),
+                );
             }
             "--frames" => {
                 i += 1;
@@ -315,6 +333,10 @@ fn run_cli() -> Result<(), StreamError> {
         }
         "query" | "slice" => {
             let is_slice = cmd == "slice";
+            if let Some(ref bp) = bed_path {
+                let text = fs::read_to_string(bp)?;
+                region_filters.extend(parse_bed_regions(&text)?);
+            }
             let writer = open_output(&output_path)?;
             if input_path.starts_with("http://") || input_path.starts_with("https://") {
                 let archive = IndexedArchive::open(HttpRangeSource::connect(&input_path)?)?;
@@ -324,6 +346,7 @@ fn run_cli() -> Result<(), StreamError> {
                     accession_filter.as_deref(),
                     tag_filter.as_ref(),
                     &frame_filter,
+                    &region_filters,
                     writer,
                 )?;
             } else {
@@ -334,6 +357,7 @@ fn run_cli() -> Result<(), StreamError> {
                     accession_filter.as_deref(),
                     tag_filter.as_ref(),
                     &frame_filter,
+                    &region_filters,
                     writer,
                 )?;
             }
@@ -495,8 +519,25 @@ fn execute_query_or_slice<S: ByteRangeSource, W: Write>(
     accession_filter: Option<&str>,
     tag_filter: Option<&(String, String)>,
     frame_filter: &[u32],
+    region_filters: &[GenomicRegion],
     mut writer: W,
 ) -> Result<(), StreamError> {
+    if !region_filters.is_empty() {
+        if is_slice {
+            let payload = archive.extract_regions(region_filters)?;
+            writer.write_all(&payload)?;
+        } else {
+            let mut resolved = Vec::with_capacity(region_filters.len());
+            for region in region_filters {
+                resolved.push(archive.resolve_region(region)?);
+            }
+            let json = serde_json::to_string_pretty(&resolved)
+                .map_err(|e| StreamError::Format(e.to_string()))?;
+            writeln!(writer, "{json}")?;
+        }
+        writer.flush()?;
+        return Ok(());
+    }
     if !frame_filter.is_empty() {
         if is_slice {
             for payload in archive.extract_frames(frame_filter)? {

@@ -2,8 +2,9 @@ use std::io::{self, BufRead, Write};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use v4proto::agent::v1::{QueryRequest, SlicePayloadFormat, TagFilter};
+use v4proto::agent::v1::{QueryRequest, RegionQuery, SlicePayloadFormat, TagFilter};
 use v4proto::encode_manifest_protojson;
+use v4stream::GenomicRegion;
 
 use crate::control::{current_unix_ms, ControlPlane};
 use crate::error::{AgentError, AgentErrorCode};
@@ -68,6 +69,8 @@ struct IssueSliceTicketArgs {
     tag_filters: Vec<TagFilterArg>,
     #[serde(default)]
     frame_indices: Vec<u32>,
+    #[serde(default)]
+    regions: Vec<String>,
     #[serde(default)]
     max_records: u32,
     #[serde(default)]
@@ -324,6 +327,11 @@ impl McpServer {
                                         "description": "Optional list of exact frame indices to extract, e.g. divergentFrameIndicesA from diff_archives.",
                                         "items": { "type": "integer", "minimum": 0 }
                                     },
+                                    "regions": {
+                                        "type": "array",
+                                        "description": "Optional list of 1-based genomic intervals, e.g. [\"chr17:100-500\"].",
+                                        "items": { "type": "string" }
+                                    },
                                     "maxRecords": {
                                         "type": "integer",
                                         "minimum": 1,
@@ -465,6 +473,17 @@ impl McpServer {
                         ),
                     )
                 })?;
+                let mut regions = Vec::with_capacity(parsed.regions.len());
+                for spec in &parsed.regions {
+                    let gr = GenomicRegion::parse(spec).map_err(|e| {
+                        AgentError::new(AgentErrorCode::ErrInvalidParams, e.to_string())
+                    })?;
+                    regions.push(RegionQuery {
+                        accession: gr.accession,
+                        start_base: gr.start_base,
+                        end_base: gr.end_base,
+                    });
+                }
                 let req = QueryRequest {
                     archive_uri: parsed.archive_uri,
                     accessions: parsed.accessions,
@@ -481,6 +500,7 @@ impl McpServer {
                     preferred_format: parse_payload_format(parsed.preferred_format.as_deref())?,
                     include_ontology_diff: parsed.include_ontology_diff,
                     frame_indices: parsed.frame_indices,
+                    regions,
                 };
                 let manifest = self.control.issue_slice_ticket(&req, now_ms)?;
                 encode_manifest_protojson(&manifest)

@@ -5,9 +5,9 @@ use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tonic::Code;
-use v4proto::agent::v1::{QueryRequest, SlicePayloadFormat, SliceTicket, TagFilter};
+use v4proto::agent::v1::{QueryRequest, RegionQuery, SlicePayloadFormat, SliceTicket, TagFilter};
 use v4proto::encode_manifest_protojson;
-use v4stream::{FileRangeSource, HttpRangeSource};
+use v4stream::{FileRangeSource, GenomicRegion, HttpRangeSource};
 
 use crate::acp::AcpRouter;
 use crate::control::{current_unix_ms, resolve_archive_path, validate_ticket, ControlPlane};
@@ -72,6 +72,7 @@ struct IssueSliceTicketInput {
     accessions: Vec<String>,
     tag_filters: Vec<TagFilterInput>,
     frame_indices: Vec<u32>,
+    regions: Vec<String>,
     max_records: u32,
     max_decoded_bytes: u64,
     preferred_format: i32,
@@ -362,6 +363,25 @@ impl ConnectServer {
                         .await;
                     }
                 };
+                let mut regions = Vec::with_capacity(input.regions.len());
+                for spec in &input.regions {
+                    match GenomicRegion::parse(spec) {
+                        Ok(gr) => regions.push(RegionQuery {
+                            accession: gr.accession,
+                            start_base: gr.start_base,
+                            end_base: gr.end_base,
+                        }),
+                        Err(e) => {
+                            return write_json_error(
+                                &mut socket,
+                                400,
+                                "invalid_argument",
+                                &e.to_string(),
+                            )
+                            .await;
+                        }
+                    }
+                }
                 let req = QueryRequest {
                     archive_uri: input.archive_uri,
                     accessions: input.accessions,
@@ -382,6 +402,7 @@ impl ConnectServer {
                     },
                     include_ontology_diff: input.include_ontology_diff,
                     frame_indices: input.frame_indices,
+                    regions,
                 };
                 match self.control.issue_slice_ticket(&req, current_unix_ms()) {
                     Ok(manifest) => match encode_manifest_protojson(&manifest) {

@@ -284,6 +284,7 @@ fn stage1_manifest_and_stage2_chunk_deterministic_serialization() {
             issued_at_unix_ms: 1_700_000_000_000,
             expires_at_unix_ms: 1_700_000_300_000,
             target_frame_indices: Vec::new(),
+            regions: Vec::new(),
         }),
     };
 

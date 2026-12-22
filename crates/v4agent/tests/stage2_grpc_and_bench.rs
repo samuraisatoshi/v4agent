@@ -112,6 +112,7 @@ async fn stage2_grpc_binary_streaming_and_ticket_security() {
         preferred_format: SlicePayloadFormat::DecodedFasta as i32,
         include_ontology_diff: true,
         frame_indices: Vec::new(),
+        regions: Vec::new(),
     };
     let manifest_dec = control
         .issue_slice_ticket(&req_decoded, current_unix_ms())
@@ -146,6 +147,7 @@ async fn stage2_grpc_binary_streaming_and_ticket_security() {
         preferred_format: SlicePayloadFormat::CompressedV4zFrames as i32,
         include_ontology_diff: false,
         frame_indices: Vec::new(),
+        regions: Vec::new(),
     };
     let manifest_cmp = control
         .issue_slice_ticket(&req_compressed, current_unix_ms())
@@ -566,6 +568,7 @@ async fn stage2_grpc_frame_indices_streaming() {
         preferred_format: SlicePayloadFormat::DecodedFasta as i32,
         include_ontology_diff: false,
         frame_indices: vec![target_frame],
+        regions: Vec::new(),
     };
     let manifest = control
         .issue_slice_ticket(&req, current_unix_ms())
@@ -585,5 +588,92 @@ async fn stage2_grpc_frame_indices_streaming() {
         got.extend_from_slice(&chunk.payload);
     }
     assert_eq!(got, expected);
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn stage2_grpc_and_mcp_region_slicing() {
+    let tmp = TempDirGuard::new("v4agent_stage2_region");
+    let archive_path = tmp.path.join("region.v4z");
+    let mut seq = Vec::with_capacity(60_000);
+    for i in 0..60_000usize {
+        seq.push(b"ACGT"[(i * 7 + i / 13) % 4]);
+    }
+    let mut fasta = Vec::new();
+    fasta.extend_from_slice(b">chr17\n");
+    for line in seq.chunks(60) {
+        fasta.extend_from_slice(line);
+        fasta.push(b'\n');
+    }
+    let mut archive_bytes = Vec::new();
+    let opts = CompressOptions {
+        fastq: false,
+        fast_mode: false,
+        profile: CompressionProfile::MaxCompression,
+        threads: 2,
+        frame_size_bytes: 8 * 1024,
+        keyframe_interval: 4,
+        cdc: true,
+    };
+    compress_stream(fasta.as_slice(), &mut archive_bytes, &opts).expect("compress");
+    fs::write(&archive_path, &archive_bytes).expect("write");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let incoming = TcpListenerStream::new(listener);
+    let server_handle = tokio::spawn(async move {
+        Server::builder()
+            .add_service(V4AgentDataPlaneServer::new(DataPlaneService::default()))
+            .serve_with_incoming(incoming)
+            .await
+            .expect("grpc server");
+    });
+
+    let mcp = v4agent::McpServer::new(ControlPlane::new(ControlLimits::default()));
+    let resp = mcp
+        .handle_line(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "issue_slice_ticket",
+                    "arguments": {
+                        "archiveUri": archive_path.to_string_lossy(),
+                        "regions": ["chr17:20001-20250"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("mcp resp");
+    let txt = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["result"]["content"][0]
+        ["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let manifest: SliceManifest = serde_json::from_str(&txt).unwrap();
+    let ticket = manifest.slice_ticket.expect("region ticket");
+    assert_eq!(ticket.regions.len(), 1);
+    assert!(ticket.frame_ranges.len() < 5);
+
+    let mut client = V4AgentDataPlaneClient::connect(format!("http://{addr}"))
+        .await
+        .expect("connect");
+    let mut stream = client
+        .stream_slice(ticket)
+        .await
+        .expect("stream")
+        .into_inner();
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.message().await.expect("chunk") {
+        verify_slice_chunk(&chunk).expect("crc");
+        out.extend_from_slice(&chunk.payload);
+    }
+    let text = String::from_utf8(out).expect("utf8");
+    let mut lines = text.lines();
+    assert_eq!(lines.next().unwrap(), ">chr17:20001-20250");
+    let got_seq: String = lines.collect();
+    assert_eq!(got_seq.as_bytes(), &seq[20_000..20_250]);
     server_handle.abort();
 }

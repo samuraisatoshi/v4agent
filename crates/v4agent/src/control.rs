@@ -4,13 +4,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use v4proto::agent::v1::{
-    ByteRange, QueryRequest, RecordHit, SliceManifest, SlicePayloadFormat, SliceTicket, TagFilter,
+    ByteRange, QueryRequest, RecordHit, RegionQuery, SliceManifest, SlicePayloadFormat, SliceTicket,
+    TagFilter,
 };
 use v4proto::container::v1::{FrameKind, OntologicalDeltaSummary, SequenceFormat, V4FooterIndex};
 use v4proto::{canonicalize_manifest, canonicalize_ticket, encode_manifest_protojson};
 use v4stream::{
-    diff_archives, DiffOptions, FileRangeSource, HttpRangeSource, IndexedArchive,
-    RecordDiffEntry, StreamError,
+    diff_archives, resolve_region_frames, DiffOptions, FileRangeSource, GenomicRegion,
+    HttpRangeSource, IndexedArchive, RecordDiffEntry, StreamError,
 };
 
 use crate::error::{AgentError, AgentErrorCode};
@@ -259,6 +260,15 @@ pub fn compute_ticket_digest(ticket: &SliceTicket) -> Vec<u8> {
         hasher.update(b"|frames|");
         for &idx in &canonical.target_frame_indices {
             hasher.update(idx.to_le_bytes());
+        }
+    }
+    if !canonical.regions.is_empty() {
+        hasher.update(b"|regions|");
+        for r in &canonical.regions {
+            hasher.update(r.accession.as_bytes());
+            hasher.update(b":");
+            hasher.update(r.start_base.to_le_bytes());
+            hasher.update(r.end_base.to_le_bytes());
         }
     }
     hasher.finalize().to_vec()
@@ -616,12 +626,83 @@ impl ControlPlane {
 
         let mut selected_indices = Vec::new();
         let mut target_frame_indices = Vec::new();
+        let mut ticket_regions: Vec<RegionQuery> = Vec::new();
         let mut hits = Vec::new();
         let mut estimated_decoded_bytes = 0u64;
         let mut truncated_by_budget = false;
         let mut required_frames: BTreeMap<u32, bool> = BTreeMap::new();
 
-        if !req.frame_indices.is_empty() {
+        if !req.regions.is_empty() {
+            let mut seen_records = BTreeSet::new();
+            for rq in &req.regions {
+                let gr = GenomicRegion {
+                    accession: rq.accession.clone(),
+                    start_base: rq.start_base,
+                    end_base: rq.end_base,
+                };
+                let resolved = resolve_region_frames(&footer, &gr).map_err(|e| {
+                    AgentError::new(AgentErrorCode::ErrInvalidParams, e.to_string())
+                })?;
+                let slice_bytes = (resolved.end_base - resolved.start_base + 1)
+                    .saturating_add(resolved.accession.len() as u64 + 64);
+                if ticket_regions.len() >= rec_budget as usize
+                    || estimated_decoded_bytes.saturating_add(slice_bytes) > byte_budget
+                {
+                    if ticket_regions.is_empty() {
+                        return Err(AgentError::new(
+                            AgentErrorCode::ErrBudgetExceeded,
+                            format!(
+                                "region {}:{}-{} ({} bytes) exceeds decoded budget {}",
+                                resolved.accession,
+                                resolved.start_base,
+                                resolved.end_base,
+                                slice_bytes,
+                                byte_budget
+                            ),
+                        ));
+                    }
+                    truncated_by_budget = true;
+                    break;
+                }
+                for &f_idx in &resolved.frame_indices {
+                    required_frames.entry(f_idx).or_insert(false);
+                }
+                for &f_idx in &resolved.founder_frame_indices {
+                    required_frames.insert(f_idx, true);
+                }
+                ticket_regions.push(RegionQuery {
+                    accession: resolved.accession.clone(),
+                    start_base: resolved.start_base,
+                    end_base: resolved.end_base,
+                });
+                estimated_decoded_bytes = estimated_decoded_bytes.saturating_add(slice_bytes);
+                if seen_records.insert(resolved.record_index) {
+                    if let Ok(rpos) = footer
+                        .records
+                        .binary_search_by_key(&resolved.record_index, |r| r.record_index)
+                    {
+                        let rec = &footer.records[rpos];
+                        let frame_opt = footer
+                            .frames
+                            .binary_search_by_key(&rec.first_frame_index, |f| f.frame_index)
+                            .ok()
+                            .map(|p| &footer.frames[p]);
+                        hits.push(RecordHit {
+                            record_index: rec.record_index,
+                            accession: rec.accession.clone(),
+                            header: rec.header.clone(),
+                            base_count: resolved.end_base - resolved.start_base + 1,
+                            record_bytes: slice_bytes,
+                            frame_index: resolved.frame_indices.first().copied().unwrap_or(0),
+                            requires_founder: frame_opt.map(|f| f.has_founder).unwrap_or(false),
+                            founder_frame_index: frame_opt
+                                .map(|f| f.founder_frame_index)
+                                .unwrap_or(0),
+                        });
+                    }
+                }
+            }
+        } else if !req.frame_indices.is_empty() {
             let mut requested = req.frame_indices.clone();
             requested.sort_unstable();
             requested.dedup();
@@ -783,6 +864,7 @@ impl ControlPlane {
             issued_at_unix_ms: now_ms,
             expires_at_unix_ms: now_ms.saturating_add(self.limits.ticket_ttl_ms),
             target_frame_indices,
+            regions: ticket_regions,
         };
         let digest = compute_ticket_digest(&ticket);
         ticket.ticket_id = format!("v4t-{}", &hex_encode(&digest)[..16]);

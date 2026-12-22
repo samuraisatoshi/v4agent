@@ -3,7 +3,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 use v4proto::agent::v1::{SliceChunk, SlicePayloadFormat, SliceTicket};
 use v4proto::make_slice_chunk;
-use v4stream::{ByteRangeSource, FileRangeSource, HttpRangeSource, IndexedArchive};
+use v4stream::{ByteRangeSource, FileRangeSource, GenomicRegion, HttpRangeSource, IndexedArchive};
 
 use crate::control::{current_unix_ms, resolve_archive_path, validate_ticket};
 use crate::error::AgentErrorCode;
@@ -106,7 +106,20 @@ pub(crate) fn drive_slice_source<S: ByteRangeSource, F: FnMut(SliceChunk) -> boo
         return Ok(());
     }
 
-    let decoded = if !ticket.target_frame_indices.is_empty() {
+    let decoded = if !ticket.regions.is_empty() {
+        let regions: Vec<GenomicRegion> = ticket
+            .regions
+            .iter()
+            .map(|r| GenomicRegion {
+                accession: r.accession.clone(),
+                start_base: r.start_base,
+                end_base: r.end_base,
+            })
+            .collect();
+        archive
+            .extract_regions(&regions)
+            .map_err(|e| Status::internal(e.to_string()))?
+    } else if !ticket.target_frame_indices.is_empty() {
         let frames = archive
             .extract_frames(&ticket.target_frame_indices)
             .map_err(|e| Status::internal(e.to_string()))?;
