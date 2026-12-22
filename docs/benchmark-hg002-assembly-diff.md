@@ -2,6 +2,12 @@
 
 This report documents empirical measurements for comparing two human genome assemblies with `v4stream` and `v4agent`. All tests used public Telomere-to-Telomere (T2T) `HG002` (`NA24385`) datasets from [`marbl/HG002`](https://github.com/marbl/hg002) and UCSC GenBank.
 
+Watch the `32 s` walkthrough at [assets/v4agent-cdc-diff-v0.1.1.mp4](assets/v4agent-cdc-diff-v0.1.1.mp4).
+
+<p align="center">
+  <img src="assets/v4agent-cdc-diff-v0.1.1.gif" alt="v4agent and v4stream v0.1.1 CDC and footer diff demo" width="100%">
+</p>
+
 ---
 
 ## 1. Environment and Datasets
