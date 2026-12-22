@@ -88,21 +88,21 @@ impl Default for CompressOptions {
     }
 }
 
-struct EncodedChunkResult {
-    frame_bytes: Vec<u8>,
-    original_bytes: u64,
-    dna_bases: u64,
-    original_crc32: u32,
-    original_sha256: Vec<u8>,
-    sequence_sha256: Vec<u8>,
-    frame_version: u32,
-    kind: FrameKind,
-    has_founder: bool,
-    founder_frame_index: u32,
-    ontology: Option<OntologicalDeltaSummary>,
+pub(crate) struct EncodedChunkResult {
+    pub(crate) frame_bytes: Vec<u8>,
+    pub(crate) original_bytes: u64,
+    pub(crate) dna_bases: u64,
+    pub(crate) original_crc32: u32,
+    pub(crate) original_sha256: Vec<u8>,
+    pub(crate) sequence_sha256: Vec<u8>,
+    pub(crate) frame_version: u32,
+    pub(crate) kind: FrameKind,
+    pub(crate) has_founder: bool,
+    pub(crate) founder_frame_index: u32,
+    pub(crate) ontology: Option<OntologicalDeltaSummary>,
 }
 
-fn build_pool(threads: usize) -> Result<rayon::ThreadPool, StreamError> {
+pub(crate) fn build_pool(threads: usize) -> Result<rayon::ThreadPool, StreamError> {
     let n = if threads == 0 {
         std::thread::available_parallelism()
             .map(|p| p.get())
@@ -155,7 +155,7 @@ fn to_sys_profile(profile: CompressionProfile) -> v4zip_sys::CompressionProfile 
     }
 }
 
-fn encode_fast_chunk(chunk: &RecordChunk, fastq: bool) -> Result<EncodedChunkResult, StreamError> {
+pub(crate) fn encode_fast_chunk(chunk: &RecordChunk, fastq: bool) -> Result<EncodedChunkResult, StreamError> {
     let frame_bytes = compress_fast_frame(&chunk.bytes, fastq)?;
     let crc = v4proto::crc32(&chunk.bytes);
     let orig_sha = Sha256::digest(&chunk.bytes).to_vec();
@@ -181,7 +181,7 @@ fn encode_fast_chunk(chunk: &RecordChunk, fastq: bool) -> Result<EncodedChunkRes
     })
 }
 
-fn encode_independent_chunk(
+pub(crate) fn encode_independent_chunk(
     chunk: &RecordChunk,
     fastq: bool,
     profile: CompressionProfile,
@@ -217,7 +217,7 @@ fn encode_independent_chunk(
     })
 }
 
-fn encode_founder_group(
+pub(crate) fn encode_founder_group(
     group_start_idx: u32,
     chunks: &[RecordChunk],
     fastq: bool,

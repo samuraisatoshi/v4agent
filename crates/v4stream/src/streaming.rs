@@ -1,34 +1,36 @@
 use std::collections::BTreeMap;
 
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use v4proto::container::v1::{
-    FrameEntry, FrameKind, OntologicalDeltaSummary, RecordIndexEntry, SequenceFormat, TagPosting,
-    V4FooterIndex,
+    FrameEntry, RecordIndexEntry, SequenceFormat, TagPosting, V4FooterIndex,
 };
 use v4proto::{
     canonicalize_footer, decode_footer_from_slice, encode_footer_with_trailer,
     validate_one_hop_keyframes, FooterError, FooterTrailer, FOOTER_MAGIC, FOOTER_TRAILER_BYTES,
 };
 
-use crate::chunker::{compute_sequence_sha256, line_content, parse_header_metadata, CdcState, RecordMeta};
-use crate::engine::{aggregate_ontology, ontology_from_frame, CompressOptions, CompressionProfile};
-use crate::error::StreamError;
-use crate::fast::{
-    compress_fast_frame, decompress_fast_frame, inspect_fast_frame_header, FAST_HEADER_BYTES,
-    FAST_MAGIC,
+use crate::chunker::{line_content, parse_header_metadata, CdcState, RecordChunk, RecordMeta};
+use crate::engine::{
+    aggregate_ontology, build_pool, encode_fast_chunk, encode_founder_group,
+    encode_independent_chunk, CompressOptions, CompressionProfile, EncodedChunkResult,
 };
+use crate::error::StreamError;
+use crate::fast::{decompress_fast_frame, inspect_fast_frame_header, FAST_HEADER_BYTES, FAST_MAGIC};
 use crate::sketch::{sketch_sequence, KmerSketcher};
 
 const V4ZIP_MAGIC: [u8; 8] = *b"V4ZIPNEW";
 
-struct ActiveFounder {
-    frame_index: u32,
-    encoder: v4zip_sys::FounderEncoder,
-    deltas_emitted: usize,
+struct PendingStreamChunk {
+    chunk: RecordChunk,
+    record_count: u32,
 }
 
 pub struct StreamEncoder {
     opts: CompressOptions,
+    pool: rayon::ThreadPool,
+    batch_window: usize,
+    pending_chunks: Vec<PendingStreamChunk>,
     hasher: Sha256,
     total_original_bytes: u64,
     line_buf: Vec<u8>,
@@ -44,7 +46,6 @@ pub struct StreamEncoder {
     active_fasta_record_pos: Option<usize>,
     active_fasta_sketcher: Option<KmerSketcher>,
     next_record_index: u32,
-    active_founder: Option<ActiveFounder>,
     frame_entries: Vec<FrameEntry>,
     record_entries: Vec<RecordIndexEntry>,
     tag_map: BTreeMap<(String, String), Vec<u32>>,
@@ -61,9 +62,25 @@ impl StreamEncoder {
                 "frame_size_bytes must be greater than zero".to_string(),
             ));
         }
+        let pool = build_pool(opts.threads)?;
+        let num_threads = pool.current_num_threads().max(1);
+        let batch_window = if (opts.fast_mode && opts.profile == CompressionProfile::MaxCompression)
+            || opts.keyframe_interval <= 1
+        {
+            if num_threads == 1 {
+                1
+            } else {
+                (num_threads * 2).clamp(2, 32)
+            }
+        } else {
+            num_threads.clamp(1, 8) * opts.keyframe_interval
+        };
         let cdc_state = CdcState::new(opts.frame_size_bytes);
         Ok(Self {
             opts,
+            pool,
+            batch_window,
+            pending_chunks: Vec::with_capacity(batch_window),
             hasher: Sha256::new(),
             total_original_bytes: 0,
             line_buf: Vec::new(),
@@ -79,7 +96,6 @@ impl StreamEncoder {
             active_fasta_record_pos: None,
             active_fasta_sketcher: None,
             next_record_index: 0,
-            active_founder: None,
             frame_entries: Vec::new(),
             record_entries: Vec::new(),
             tag_map: BTreeMap::new(),
@@ -88,6 +104,113 @@ impl StreamEncoder {
             out_queue: Vec::new(),
             finished: false,
         })
+    }
+
+    pub fn batch_window(&self) -> usize {
+        self.batch_window
+    }
+
+    fn flush_pending_batch(&mut self) -> Result<(), StreamError> {
+        if self.pending_chunks.is_empty() {
+            return Ok(());
+        }
+        let taken = std::mem::take(&mut self.pending_chunks);
+        let base_idx = self.frame_entries.len() as u32;
+        let (chunks, rec_counts): (Vec<RecordChunk>, Vec<u32>) = taken
+            .into_iter()
+            .map(|p| (p.chunk, p.record_count))
+            .unzip();
+
+        let fastq = self.opts.fastq;
+        let profile = self.opts.profile;
+        let encoded_frames: Vec<EncodedChunkResult> =
+            if self.opts.fast_mode && profile == CompressionProfile::MaxCompression {
+                self.pool.install(|| {
+                    chunks
+                        .par_iter()
+                        .map(|c| encode_fast_chunk(c, fastq))
+                        .collect::<Result<Vec<_>, _>>()
+                })?
+            } else if self.opts.keyframe_interval <= 1 {
+                self.pool.install(|| {
+                    chunks
+                        .par_iter()
+                        .map(|c| encode_independent_chunk(c, fastq, profile))
+                        .collect::<Result<Vec<_>, _>>()
+                })?
+            } else {
+                let interval = self.opts.keyframe_interval;
+                let group_slices: Vec<(u32, &[RecordChunk])> = chunks
+                    .chunks(interval)
+                    .enumerate()
+                    .map(|(g, slice)| (base_idx + (g * interval) as u32, slice))
+                    .collect();
+                let nested = self.pool.install(|| {
+                    group_slices
+                        .par_iter()
+                        .map(|(start_idx, slice)| {
+                            encode_founder_group(*start_idx, slice, fastq, profile)
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })?;
+                nested.into_iter().flatten().collect()
+            };
+
+        for (local_idx, ((chunk, rec_count), enc)) in chunks
+            .into_iter()
+            .zip(rec_counts.into_iter())
+            .zip(encoded_frames.into_iter())
+            .enumerate()
+        {
+            let idx = base_idx + local_idx as u32;
+            let compressed_bytes = enc.frame_bytes.len() as u64;
+            self.out_queue.extend_from_slice(&enc.frame_bytes);
+
+            self.frame_entries.push(FrameEntry {
+                frame_index: idx,
+                byte_offset: self.byte_offset,
+                compressed_bytes,
+                original_bytes: enc.original_bytes,
+                dna_bases: enc.dna_bases,
+                original_crc32: enc.original_crc32,
+                frame_version: enc.frame_version,
+                kind: enc.kind as i32,
+                has_founder: enc.has_founder,
+                founder_frame_index: enc.founder_frame_index,
+                fasta_continuation: chunk.fasta_continuation,
+                first_record_index: chunk.first_record_index,
+                record_count: rec_count,
+                ontology: enc.ontology,
+                original_sha256: enc.original_sha256,
+                sequence_sha256: enc.sequence_sha256,
+            });
+
+            for rec in chunk.records {
+                for (k, v) in &rec.tags {
+                    self.tag_map
+                        .entry((k.clone(), v.clone()))
+                        .or_default()
+                        .push(rec.record_index);
+                }
+                self.record_entries.push(RecordIndexEntry {
+                    record_index: rec.record_index,
+                    accession: rec.accession,
+                    header: rec.header,
+                    first_frame_index: idx,
+                    frame_span: rec.frame_span,
+                    offset_in_first_frame: rec.offset_in_frame,
+                    record_bytes: rec.record_bytes,
+                    base_count: rec.base_count,
+                    mate_pair_group: 0,
+                    mate_role: 0,
+                    kmer_sketch: rec.kmer_sketch,
+                });
+            }
+
+            self.byte_offset += compressed_bytes;
+            self.total_dna_bases += chunk.total_bases;
+        }
+        Ok(())
     }
 
     fn emit_chunk(&mut self) -> Result<(), StreamError> {
@@ -116,153 +239,20 @@ impl StreamEncoder {
         self.cur_first_record_index = 0;
         self.cur_record_count = 0;
 
-        let idx = self.frame_entries.len() as u32;
-        let orig_len = chunk_bytes.len() as u64;
-        let crc = v4proto::crc32(&chunk_bytes);
-        let original_sha256 = Sha256::digest(&chunk_bytes).to_vec();
-        let sequence_sha256 = compute_sequence_sha256(&chunk_bytes, self.opts.fastq);
-
-        let sys_profile = match self.opts.profile {
-            CompressionProfile::MaxCompression => v4zip_sys::CompressionProfile::MaxCompression,
-            CompressionProfile::StreamOptimized => v4zip_sys::CompressionProfile::StreamOptimized,
-        };
-        let (frame_bytes, frame_version, kind, has_founder, founder_frame_index, dna_bases, onto) =
-            if self.opts.fast_mode && self.opts.profile == CompressionProfile::MaxCompression {
-                let frame = compress_fast_frame(&chunk_bytes, self.opts.fastq)?;
-                let onto = OntologicalDeltaSummary {
-                    total_bases: chunk_bases,
-                    literal_bases: chunk_bases,
-                    dna_strategy: 255,
-                    ..Default::default()
-                };
-                (
-                    frame,
-                    1u32,
-                    FrameKind::FastZstd,
-                    false,
-                    0u32,
-                    chunk_bases,
-                    onto,
-                )
-            } else if self.opts.keyframe_interval <= 1 {
-                let frame = v4zip_sys::compress_frame_with_profile(
-                    &chunk_bytes,
-                    self.opts.fastq,
-                    chunk_cont,
-                    false,
-                    sys_profile,
-                )?;
-                let onto = ontology_from_frame(&frame, orig_len, crc);
-                let total_bases = onto.total_bases;
-                let kind = if self.opts.profile == CompressionProfile::StreamOptimized {
-                    FrameKind::StreamOptimized
-                } else {
-                    FrameKind::Independent
-                };
-                (
-                    frame,
-                    5u32,
-                    kind,
-                    false,
-                    0u32,
-                    total_bases,
-                    onto,
-                )
-            } else {
-                let need_new_founder = match &self.active_founder {
-                    None => true,
-                    Some(af) => af.deltas_emitted + 1 >= self.opts.keyframe_interval,
-                };
-                if need_new_founder {
-                    self.active_founder = None;
-                    let (encoder, frame) = v4zip_sys::FounderEncoder::new_with_profile(
-                        &chunk_bytes,
-                        self.opts.fastq,
-                        sys_profile,
-                    )?;
-                    let onto = ontology_from_frame(&frame, orig_len, crc);
-                    let total_bases = onto.total_bases;
-                    self.active_founder = Some(ActiveFounder {
-                        frame_index: idx,
-                        encoder,
-                        deltas_emitted: 0,
-                    });
-                    (
-                        frame,
-                        5u32,
-                        FrameKind::FounderKeyframe,
-                        false,
-                        idx,
-                        total_bases,
-                        onto,
-                    )
-                } else {
-                    let af = self.active_founder.as_mut().unwrap();
-                    let frame = af
-                        .encoder
-                        .compress_delta(&chunk_bytes, self.opts.fastq, chunk_cont)?;
-                    af.deltas_emitted += 1;
-                    let founder_idx = af.frame_index;
-                    let onto = ontology_from_frame(&frame, orig_len, crc);
-                    let total_bases = onto.total_bases;
-                    (
-                        frame,
-                        5u32,
-                        FrameKind::Delta1hop,
-                        true,
-                        founder_idx,
-                        total_bases,
-                        onto,
-                    )
-                }
-            };
-
-        let compressed_bytes = frame_bytes.len() as u64;
-        self.out_queue.extend_from_slice(&frame_bytes);
-
-        self.frame_entries.push(FrameEntry {
-            frame_index: idx,
-            byte_offset: self.byte_offset,
-            compressed_bytes,
-            original_bytes: orig_len,
-            dna_bases,
-            original_crc32: crc,
-            frame_version,
-            kind: kind as i32,
-            has_founder,
-            founder_frame_index,
-            fasta_continuation: chunk_cont,
-            first_record_index: chunk_first_rec,
+        self.pending_chunks.push(PendingStreamChunk {
+            chunk: RecordChunk {
+                bytes: chunk_bytes,
+                records: chunk_records,
+                total_bases: chunk_bases,
+                fasta_continuation: chunk_cont,
+                first_record_index: chunk_first_rec,
+            },
             record_count: chunk_rec_count,
-            ontology: Some(onto),
-            original_sha256,
-            sequence_sha256,
         });
 
-        for rec in chunk_records {
-            for (k, v) in &rec.tags {
-                self.tag_map
-                    .entry((k.clone(), v.clone()))
-                    .or_default()
-                    .push(rec.record_index);
-            }
-            self.record_entries.push(RecordIndexEntry {
-                record_index: rec.record_index,
-                accession: rec.accession,
-                header: rec.header,
-                first_frame_index: idx,
-                frame_span: rec.frame_span,
-                offset_in_first_frame: rec.offset_in_frame,
-                record_bytes: rec.record_bytes,
-                base_count: rec.base_count,
-                mate_pair_group: 0,
-                mate_role: 0,
-                kmer_sketch: rec.kmer_sketch,
-            });
+        if self.pending_chunks.len() >= self.batch_window {
+            self.flush_pending_batch()?;
         }
-
-        self.byte_offset += compressed_bytes;
-        self.total_dna_bases += chunk_bases;
         Ok(())
     }
 
@@ -306,12 +296,14 @@ impl StreamEncoder {
                         .or_default()
                         .push(rec_idx);
                 }
+                let next_frame_index =
+                    (self.frame_entries.len() + self.pending_chunks.len()) as u32;
                 let pos = self.record_entries.len();
                 self.record_entries.push(RecordIndexEntry {
                     record_index: rec_idx,
                     accession,
                     header,
-                    first_frame_index: self.frame_entries.len() as u32,
+                    first_frame_index: next_frame_index,
                     frame_span: 1,
                     offset_in_first_frame: offset_in_frame,
                     record_bytes: header_len,
@@ -541,7 +533,7 @@ impl StreamEncoder {
             self.record_entries[pos].kmer_sketch = sk.finalize();
         }
         self.emit_chunk()?;
-        self.active_founder = None;
+        self.flush_pending_batch()?;
 
         let tag_postings = std::mem::take(&mut self.tag_map)
             .into_iter()
