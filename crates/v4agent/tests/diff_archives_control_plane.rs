@@ -217,7 +217,7 @@ fn mcp_initialize_instructions_and_complete_input_schemas() {
     )
     .expect("parse tools/list");
     let tools = list_resp["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 8);
 
     for tool in tools {
         let name = tool["name"].as_str().unwrap();

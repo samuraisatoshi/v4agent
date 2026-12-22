@@ -93,7 +93,7 @@ fn mcp_stage1_tools_and_zero_raw_dna() {
     )
     .expect("json");
     let tools = list_resp["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 8);
 
     let inspect_raw = server
         .handle_line(
@@ -175,6 +175,7 @@ fn acp_handoff_ticket_determinism_and_typed_errors() {
         max_decoded_bytes: 64 * 1024,
         max_response_bytes: 512 * 1024,
         ticket_ttl_ms: 60_000,
+        archive_roots: Vec::new(),
     });
 
     let req = QueryRequest {
@@ -545,4 +546,153 @@ fn mcp_summarize_divergent_edits_compact_and_bounded() {
     assert!(body["blocksAnalyzed"].as_u64().unwrap() >= 1);
     assert_eq!(body["totalSubstitutions"], 1);
     assert_eq!(body["structuralBlocksSkipped"], 0);
+}
+
+#[test]
+fn mcp_discovery_resources_prompts_and_cohort_diff() {
+    let tmp = TempDirGuard::new("v4agent_cohort_mcp");
+    let path_a = tmp.path.join("a.v4z");
+    let path_b = tmp.path.join("b.v4z");
+    let path_c = tmp.path.join("c.v4z");
+    write_sample_archive(&path_a, 8, "A");
+    write_sample_archive(&path_b, 8, "A");
+    write_sample_archive(&path_c, 10, "B");
+
+    let limits = ControlLimits {
+        archive_roots: vec![tmp.path.clone()],
+        ..ControlLimits::default()
+    };
+    let server = McpServer::new(ControlPlane::new(limits));
+
+    let init_resp: Value = serde_json::from_str(
+        &server
+            .handle_line(&json!({"jsonrpc":"2.0","id":1,"method":"initialize"}).to_string())
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(init_resp["result"]["capabilities"].get("resources").is_some());
+    assert!(init_resp["result"]["capabilities"].get("prompts").is_some());
+
+    let res_list: Value = serde_json::from_str(
+        &server
+            .handle_line(&json!({"jsonrpc":"2.0","id":2,"method":"resources/list"}).to_string())
+            .unwrap(),
+    )
+    .unwrap();
+    let resources = res_list["result"]["resources"].as_array().unwrap();
+    assert_eq!(resources.len(), 3);
+    assert_eq!(resources[0]["uri"], "v4z://a.v4z");
+
+    let res_read: Value = serde_json::from_str(
+        &server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "resources/read",
+                    "params": { "uri": "v4z://a.v4z" }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    let txt = res_read["result"]["contents"][0]["text"].as_str().unwrap();
+    assert_no_raw_dna(txt);
+    let inspect_json: Value = serde_json::from_str(txt).unwrap();
+    assert_eq!(inspect_json["recordCount"], 8);
+
+    let traversal: Value = serde_json::from_str(
+        &server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "resources/read",
+                    "params": { "uri": "v4z://../../etc/passwd" }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(traversal["error"]["data"]["errorCode"], "ERR_INVALID_PARAMS");
+
+    let prompts_list: Value = serde_json::from_str(
+        &server
+            .handle_line(&json!({"jsonrpc":"2.0","id":5,"method":"prompts/list"}).to_string())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(prompts_list["result"]["prompts"].as_array().unwrap().len(), 3);
+
+    let prompt_get: Value = serde_json::from_str(
+        &server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "prompts/get",
+                    "params": {
+                        "name": "compare_assemblies",
+                        "arguments": { "archiveA": "a.v4z", "archiveB": "c.v4z" }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(prompt_get["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("diff_archives"));
+
+    let list_raw = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": { "name": "list_archives", "arguments": {} }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let list_txt = serde_json::from_str::<Value>(&list_raw).unwrap()["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let list_body: Value = serde_json::from_str(&list_txt).unwrap();
+    assert_eq!(list_body["count"], 3);
+
+    let cohort_raw = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "diff_cohort",
+                    "arguments": {
+                        "archives": [
+                            path_a.to_string_lossy(),
+                            path_b.to_string_lossy(),
+                            path_c.to_string_lossy()
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert_no_raw_dna(&cohort_raw);
+    let cohort_txt = serde_json::from_str::<Value>(&cohort_raw).unwrap()["result"]["content"][0]
+        ["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cohort_body: Value = serde_json::from_str(&cohort_txt).unwrap();
+    assert_eq!(cohort_body["archiveCount"], 3);
+    assert_eq!(cohort_body["pairwise"].as_array().unwrap().len(), 3);
 }

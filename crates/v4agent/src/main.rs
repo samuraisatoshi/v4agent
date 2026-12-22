@@ -1,5 +1,6 @@
 use std::fs;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -118,6 +119,7 @@ async fn run_benchmark(size_mb: usize, fast_only: bool) -> Result<(), Box<dyn st
         max_decoded_bytes: 256 * 1024 * 1024,
         max_response_bytes: 16 * 1024 * 1024,
         ticket_ttl_ms: 300_000,
+        archive_roots: Vec::new(),
     });
     let req = QueryRequest {
         archive_uri: tmp_path.to_string_lossy().to_string(),
@@ -202,7 +204,23 @@ async fn run_benchmark(size_mb: usize, fast_only: bool) -> Result<(), Box<dyn st
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 2 && args[1] == "mcp-stdio" {
-        let server = McpServer::new(ControlPlane::new(ControlLimits::default()));
+        let mut limits = ControlLimits::default();
+        if let Ok(env_dirs) = std::env::var("V4AGENT_ARCHIVE_DIR") {
+            for p in std::env::split_paths(&env_dirs) {
+                if !p.as_os_str().is_empty() {
+                    limits.archive_roots.push(p);
+                }
+            }
+        }
+        let mut i = 2usize;
+        while i < args.len() {
+            if args[i] == "--archive-dir" && i + 1 < args.len() {
+                limits.archive_roots.push(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            i += 1;
+        }
+        let server = McpServer::new(ControlPlane::new(limits));
         if let Err(err) = server.serve_stdio() {
             eprintln!("v4agent error: {err}");
             return ExitCode::FAILURE;
@@ -240,10 +258,21 @@ async fn main() -> ExitCode {
 
     if args.len() >= 2 && (args[1] == "connect" || args[1] == "serve") {
         let mut bind = "127.0.0.1:8080".to_string();
+        let mut limits = ControlLimits::default();
+        if let Ok(env_dirs) = std::env::var("V4AGENT_ARCHIVE_DIR") {
+            for p in std::env::split_paths(&env_dirs) {
+                if !p.as_os_str().is_empty() {
+                    limits.archive_roots.push(p);
+                }
+            }
+        }
         let mut i = 2usize;
         while i < args.len() {
             if args[i] == "--bind" && i + 1 < args.len() {
                 bind = args[i + 1].clone();
+                i += 1;
+            } else if args[i] == "--archive-dir" && i + 1 < args.len() {
+                limits.archive_roots.push(PathBuf::from(&args[i + 1]));
                 i += 1;
             }
             i += 1;
@@ -256,7 +285,7 @@ async fn main() -> ExitCode {
             }
         };
         let srv = ConnectServer::new(
-            ControlPlane::new(ControlLimits::default()),
+            ControlPlane::new(limits),
             DataPlaneService::default(),
         );
         if let Err(e) = srv.serve_with_incoming(listener).await {

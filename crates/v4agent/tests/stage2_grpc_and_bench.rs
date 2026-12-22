@@ -98,6 +98,7 @@ async fn stage2_grpc_binary_streaming_and_ticket_security() {
         max_decoded_bytes: 32 * 1024 * 1024,
         max_response_bytes: 4 * 1024 * 1024,
         ticket_ttl_ms: 120_000,
+        archive_roots: Vec::new(),
     });
 
     let req_decoded = QueryRequest {
@@ -247,6 +248,7 @@ async fn connectrpc_stage1_and_binary_stage2_stream() {
             max_decoded_bytes: 32 * 1024 * 1024,
             max_response_bytes: 4 * 1024 * 1024,
             ticket_ttl_ms: 120_000,
+            archive_roots: Vec::new(),
         }),
         DataPlaneService::with_chunk_bytes(4096),
     );
@@ -414,6 +416,7 @@ async fn unified_http_gateway_health_mcp_acp_and_stage2_stream() {
             max_decoded_bytes: 32 * 1024 * 1024,
             max_response_bytes: 4 * 1024 * 1024,
             ticket_ttl_ms: 120_000,
+            archive_roots: Vec::new(),
         }),
         DataPlaneService::with_chunk_bytes(2048),
     );

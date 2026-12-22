@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -10,9 +12,9 @@ use v4proto::agent::v1::{
 use v4proto::container::v1::{FrameKind, OntologicalDeltaSummary, SequenceFormat, V4FooterIndex};
 use v4proto::{canonicalize_manifest, canonicalize_ticket, encode_manifest_protojson};
 use v4stream::{
-    diff_archives, resolve_region_frames, summarize_divergent_edits, ArchiveEditSummary,
-    DiffOptions, EditSummaryOptions, FileRangeSource, GenomicRegion, HttpRangeSource,
-    IndexedArchive, RecordDiffEntry, StreamError,
+    diff_archives, diff_cohort_footers, resolve_region_frames, summarize_divergent_edits,
+    ArchiveEditSummary, ByteRangeSource, CohortDiffSummary, DiffOptions, EditSummaryOptions,
+    FileRangeSource, GenomicRegion, HttpRangeSource, IndexedArchive, RecordDiffEntry, StreamError,
 };
 
 use crate::error::{AgentError, AgentErrorCode};
@@ -23,6 +25,7 @@ pub struct ControlLimits {
     pub max_decoded_bytes: u64,
     pub max_response_bytes: usize,
     pub ticket_ttl_ms: u64,
+    pub archive_roots: Vec<PathBuf>,
 }
 
 impl Default for ControlLimits {
@@ -32,6 +35,58 @@ impl Default for ControlLimits {
             max_decoded_bytes: 64 * 1024 * 1024,
             max_response_bytes: 512 * 1024,
             ticket_ttl_ms: 300_000,
+            archive_roots: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveCatalogEntry {
+    pub uri: String,
+    pub path: String,
+    pub file_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveCatalogReport {
+    pub roots: Vec<String>,
+    pub count: usize,
+    pub archives: Vec<ArchiveCatalogEntry>,
+}
+
+fn collect_v4z_files(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<ArchiveCatalogEntry>,
+) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect_v4z_files(root, &path, depth + 1, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("v4z") {
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push(ArchiveCatalogEntry {
+                uri: format!("v4z://{rel}"),
+                path: path.to_string_lossy().into_owned(),
+                file_bytes: meta.len(),
+            });
         }
     }
 }
@@ -694,6 +749,113 @@ impl ControlPlane {
                 ),
             ));
         }
+        let encoded = serde_json::to_string(&summary)
+            .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))?;
+        self.enforce_response_limit(&encoded)?;
+        Ok(summary)
+    }
+
+    pub fn list_archives(&self) -> Result<ArchiveCatalogReport, AgentError> {
+        let mut archives = Vec::new();
+        let mut roots = Vec::with_capacity(self.limits.archive_roots.len());
+        for root in &self.limits.archive_roots {
+            roots.push(root.to_string_lossy().into_owned());
+            if root.is_dir() {
+                collect_v4z_files(root, root, 0, &mut archives);
+            }
+        }
+        let report = ArchiveCatalogReport {
+            roots,
+            count: archives.len(),
+            archives,
+        };
+        let encoded = serde_json::to_string(&report)
+            .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))?;
+        self.enforce_response_limit(&encoded)?;
+        Ok(report)
+    }
+
+    pub fn resolve_resource_uri(&self, uri: &str) -> Result<PathBuf, AgentError> {
+        let rel = uri.strip_prefix("v4z://").ok_or_else(|| {
+            AgentError::new(
+                AgentErrorCode::ErrInvalidParams,
+                format!("unsupported resource URI scheme: {uri}"),
+            )
+        })?;
+        if rel.is_empty() || rel.contains("..") || rel.starts_with('/') || rel.starts_with('\\') {
+            return Err(AgentError::new(
+                AgentErrorCode::ErrInvalidParams,
+                format!("invalid resource URI path: {uri}"),
+            ));
+        }
+        if self.limits.archive_roots.is_empty() {
+            return Err(AgentError::new(
+                AgentErrorCode::ErrArchiveNotFound,
+                "no archive directories configured",
+            ));
+        }
+        for root in &self.limits.archive_roots {
+            let Ok(canon_root) = fs::canonicalize(root) else {
+                continue;
+            };
+            let candidate = canon_root.join(rel);
+            let Ok(canon_cand) = fs::canonicalize(&candidate) else {
+                continue;
+            };
+            if !canon_cand.starts_with(&canon_root) {
+                return Err(AgentError::new(
+                    AgentErrorCode::ErrInvalidParams,
+                    "resource path escapes configured archive root",
+                ));
+            }
+            if canon_cand.is_file() {
+                return Ok(canon_cand);
+            }
+        }
+        Err(AgentError::new(
+            AgentErrorCode::ErrArchiveNotFound,
+            format!("resource archive not found: {uri}"),
+        ))
+    }
+
+    pub fn diff_cohort(
+        &self,
+        archives: &[String],
+        strict_bytes: bool,
+    ) -> Result<CohortDiffSummary, AgentError> {
+        if archives.len() < 2 {
+            return Err(AgentError::new(
+                AgentErrorCode::ErrInvalidParams,
+                "diff_cohort requires at least 2 archives",
+            ));
+        }
+        let mut opened = Vec::with_capacity(archives.len());
+        for uri in archives {
+            let resolved = resolve_archive_path(uri)?;
+            let (footer, total_len, footer_io) =
+                if resolved.starts_with("http://") || resolved.starts_with("https://") {
+                    let src = HttpRangeSource::connect(&resolved)
+                        .map_err(|e| map_open_error(e, uri))?;
+                    let a = IndexedArchive::open(src).map_err(|e| map_open_error(e, uri))?;
+                    let t = a.source().total_len().map_err(|e| map_open_error(e, uri))?;
+                    let f_io = t.saturating_sub(a.trailer().footer_offset);
+                    (a.footer().clone(), t, f_io)
+                } else {
+                    let src = FileRangeSource::open(&resolved)
+                        .map_err(|e| map_open_error(e, uri))?;
+                    let a = IndexedArchive::open(src).map_err(|e| map_open_error(e, uri))?;
+                    let t = a.source().total_len().map_err(|e| map_open_error(e, uri))?;
+                    let f_io = t.saturating_sub(a.trailer().footer_offset);
+                    (a.footer().clone(), t, f_io)
+                };
+            opened.push((uri.clone(), footer, total_len, footer_io));
+        }
+        let refs: Vec<(&str, &V4FooterIndex, u64, u64)> = opened
+            .iter()
+            .map(|(u, f, t, fio)| (u.as_str(), f, *t, *fio))
+            .collect();
+        let summary = diff_cohort_footers(&refs, strict_bytes)
+            .map_err(|e| AgentError::new(AgentErrorCode::ErrInvalidParams, e.to_string()))?;
         let encoded = serde_json::to_string(&summary)
             .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))?;
         self.enforce_response_limit(&encoded)?;

@@ -77,6 +77,13 @@ struct SummarizeEditsInput {
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
+struct DiffCohortInput {
+    archives: Vec<String>,
+    strict_bytes: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
 struct IssueSliceTicketInput {
     archive_uri: String,
     accessions: Vec<String>,
@@ -380,6 +387,35 @@ impl ConnectServer {
                     input.max_blocks,
                     input.max_events_per_block,
                 ) {
+                    Ok(report) => {
+                        let json = serde_json::to_string(&report).unwrap_or_default();
+                        write_http_response(&mut socket, 200, "application/json", json.as_bytes())
+                            .await
+                    }
+                    Err(err) => write_agent_error(&mut socket, err).await,
+                }
+            }
+            "/v4proto.agent.v1.ControlPlane/ListArchives" => match self.control.list_archives() {
+                Ok(report) => {
+                    let json = serde_json::to_string(&report).unwrap_or_default();
+                    write_http_response(&mut socket, 200, "application/json", json.as_bytes()).await
+                }
+                Err(err) => write_agent_error(&mut socket, err).await,
+            },
+            "/v4proto.agent.v1.ControlPlane/DiffCohort" => {
+                let input: DiffCohortInput = match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return write_json_error(
+                            &mut socket,
+                            400,
+                            "invalid_argument",
+                            &e.to_string(),
+                        )
+                        .await;
+                    }
+                };
+                match self.control.diff_cohort(&input.archives, input.strict_bytes) {
                     Ok(report) => {
                         let json = serde_json::to_string(&report).unwrap_or_default();
                         write_http_response(&mut socket, 200, "application/json", json.as_bytes())

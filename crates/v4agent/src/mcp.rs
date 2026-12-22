@@ -72,6 +72,14 @@ struct SummarizeEditsArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct DiffCohortArgs {
+    archives: Vec<String>,
+    #[serde(default)]
+    strict_bytes: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct IssueSliceTicketArgs {
     archive_uri: String,
     #[serde(default)]
@@ -167,7 +175,9 @@ impl McpServer {
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {
-                        "tools": {}
+                        "tools": {},
+                        "resources": {},
+                        "prompts": {}
                     },
                     "serverInfo": {
                         "name": "v4agent",
@@ -397,10 +407,176 @@ impl McpServer {
                                     }
                                 }
                             }
+                        },
+                        {
+                            "name": "list_archives",
+                            "description": "List .v4z archives discovered inside configured archive directories",
+                            "inputSchema": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {}
+                            }
+                        },
+                        {
+                            "name": "diff_cohort",
+                            "description": "Compare N archive footers in one pass for core, accessory, singleton, and pairwise similarity metrics",
+                            "inputSchema": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["archives"],
+                                "properties": {
+                                    "archives": {
+                                        "type": "array",
+                                        "minItems": 2,
+                                        "description": "List of at least two .v4z archive paths or range URLs.",
+                                        "items": { "type": "string" }
+                                    },
+                                    "strictBytes": {
+                                        "type": "boolean",
+                                        "description": "If true, compare raw original_sha256 instead of sequence_sha256. Defaults to false."
+                                    }
+                                }
+                            }
                         }
                     ]
                 }
             }),
+            "resources/list" => match self.control.list_archives() {
+                Ok(catalog) => {
+                    let resources: Vec<Value> = catalog
+                        .archives
+                        .into_iter()
+                        .map(|entry| {
+                            json!({
+                                "uri": entry.uri,
+                                "name": entry.path,
+                                "mimeType": "application/vnd.v4zip.footer+json",
+                                "size": entry.file_bytes
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "resources": resources }
+                    })
+                }
+                Err(err) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": err.code.jsonrpc_code(),
+                        "message": err.message,
+                        "data": { "errorCode": err.code.as_str() }
+                    }
+                }),
+            },
+            "resources/read" => {
+                let uri = req
+                    .params
+                    .get("uri")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match self
+                    .control
+                    .resolve_resource_uri(uri)
+                    .and_then(|p| self.control.inspect(&p.to_string_lossy()))
+                    .and_then(|report| {
+                        serde_json::to_string(&report)
+                            .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))
+                    }) {
+                    Ok(text) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "contents": [{
+                                "uri": uri,
+                                "mimeType": "application/vnd.v4zip.footer+json",
+                                "text": text
+                            }]
+                        }
+                    }),
+                    Err(err) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": err.code.jsonrpc_code(),
+                            "message": err.message,
+                            "data": { "errorCode": err.code.as_str() }
+                        }
+                    }),
+                }
+            }
+            "prompts/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "prompts": [
+                        {
+                            "name": "compare_assemblies",
+                            "description": "Compare two local .v4z assemblies using footer fingerprints, MinHash ANI, and bounded edit summaries.",
+                            "arguments": [
+                                { "name": "archiveA", "description": "Baseline .v4z archive path.", "required": true },
+                                { "name": "archiveB", "description": "Target .v4z archive path.", "required": true }
+                            ]
+                        },
+                        {
+                            "name": "slice_locus",
+                            "description": "Inspect headers and issue a minimal Stage-2 ticket for a 1-based genomic interval.",
+                            "arguments": [
+                                { "name": "archiveUri", "description": "Target .v4z archive path.", "required": true },
+                                { "name": "region", "description": "1-based interval such as chr17:1000-2000.", "required": true }
+                            ]
+                        },
+                        {
+                            "name": "triage_cohort",
+                            "description": "Discover local .v4z archives and compute N-way core/accessory/singleton cohort similarity.",
+                            "arguments": []
+                        }
+                    ]
+                }
+            }),
+            "prompts/get" => {
+                let pname = req.params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let pargs = req.params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let msg_text = match pname {
+                    "compare_assemblies" => format!(
+                        "Call diff_archives on archiveA={} and archiveB={}. Review skipped bytes, pairingMethod, and estimatedAniPct. Then call summarize_divergent_edits or issue_slice_ticket with divergentFrameIndicesA.",
+                        pargs.get("archiveA").and_then(|v| v.as_str()).unwrap_or("<archiveA>"),
+                        pargs.get("archiveB").and_then(|v| v.as_str()).unwrap_or("<archiveB>")
+                    ),
+                    "slice_locus" => format!(
+                        "Call inspect on archiveUri={} and then issue_slice_ticket with regions=[\"{}\"] to stream only the intersecting frames via Stage-2.",
+                        pargs.get("archiveUri").and_then(|v| v.as_str()).unwrap_or("<archiveUri>"),
+                        pargs.get("region").and_then(|v| v.as_str()).unwrap_or("chr1:1-1000")
+                    ),
+                    "triage_cohort" => "Call list_archives to discover local .v4z files, then pass at least two paths to diff_cohort to identify core, accessory, and singleton frames.".to_string(),
+                    other => {
+                        return Some(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32602,
+                                    "message": format!("unknown prompt: {other}")
+                                }
+                            })
+                            .to_string(),
+                        );
+                    }
+                };
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "description": format!("Workflow prompt: {pname}"),
+                        "messages": [{
+                            "role": "user",
+                            "content": { "type": "text", "text": msg_text }
+                        }]
+                    }
+                })
+            }
             "tools/call" => match self.dispatch_tool_call(req.params, current_unix_ms()) {
                 Ok(text) => json!({
                     "jsonrpc": "2.0",
@@ -565,6 +741,24 @@ impl McpServer {
                 };
                 let manifest = self.control.issue_slice_ticket(&req, now_ms)?;
                 encode_manifest_protojson(&manifest)
+                    .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))
+            }
+            "list_archives" => {
+                let report = self.control.list_archives()?;
+                serde_json::to_string(&report)
+                    .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))
+            }
+            "diff_cohort" => {
+                let parsed: DiffCohortArgs = serde_json::from_value(args).map_err(|e| {
+                    AgentError::new(
+                        AgentErrorCode::ErrInvalidParams,
+                        format!("{e}; expected {{\"archives\": [\"a.v4z\", \"b.v4z\"]}}"),
+                    )
+                })?;
+                let report = self
+                    .control
+                    .diff_cohort(&parsed.archives, parsed.strict_bytes)?;
+                serde_json::to_string(&report)
                     .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))
             }
             unknown => Err(AgentError::new(

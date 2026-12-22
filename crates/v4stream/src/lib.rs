@@ -1,4 +1,5 @@
 pub mod chunker;
+pub mod cohort;
 pub mod diff;
 pub mod edits;
 pub mod engine;
@@ -11,6 +12,8 @@ pub mod region;
 pub mod sketch;
 pub mod streaming;
 
+pub use chunker::{chunk_records, chunk_records_with_mode};
+pub use cohort::{diff_cohort_footers, CohortDiffSummary, CohortEntry, CohortPairMetric};
 pub use diff::{
     diff_archives, diff_footers, diff_indexed_archives, ArchiveDiffSummary, DiffOptions,
     RecordDiffEntry,

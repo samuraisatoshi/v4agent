@@ -6,7 +6,7 @@ use v4proto::read_footer_from_archive;
 use v4stream::chunker::TransparentReader;
 use v4stream::{
     compress_paired_fastq, compress_stream, decompress_paired_fastq, decompress_stream,
-    diff_indexed_archives, parse_bed_regions, summarize_divergent_edits,
+    diff_cohort_footers, diff_indexed_archives, parse_bed_regions, summarize_divergent_edits,
     write_paired_divergent_fasta, ByteRangeSource, CompressOptions, CompressionProfile,
     DiffOptions, EditSummaryOptions, FileRangeSource, GenomicRegion, HttpRangeSource,
     IndexedArchive, StreamDecoder, StreamEncoder, StreamError,
@@ -76,16 +76,31 @@ fn run_cli() -> Result<(), StreamError> {
     let mut extract_div_b: Option<String> = None;
     let mut emit_edits = false;
     let mut paired_prefix: Option<String> = None;
+    let mut cohort_paths: Vec<String> = Vec::new();
 
     let mut i = 2usize;
     while i < args.len() {
         match args[i].as_str() {
             "-i" | "--input" => {
                 i += 1;
-                input_path = args
+                let v = args
                     .get(i)
                     .ok_or_else(|| StreamError::InvalidArgument("missing --input value".to_string()))?
                     .clone();
+                if cmd == "diff-cohort" {
+                    cohort_paths.push(v);
+                } else {
+                    input_path = v;
+                }
+            }
+            "--archives" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    StreamError::InvalidArgument("missing --archives value".to_string())
+                })?;
+                for part in v.split(',').filter(|s| !s.trim().is_empty()) {
+                    cohort_paths.push(part.trim().to_string());
+                }
             }
             "-o" | "--output" => {
                 i += 1;
@@ -573,6 +588,62 @@ fn run_cli() -> Result<(), StreamError> {
                 );
                 if let (Some(j), Some(ani)) = (summary.sketch_jaccard, summary.estimated_ani_pct) {
                     println!("sketch_jaccard={j:.4} estimated_ani={ani:.2}%");
+                }
+            }
+            Ok(())
+        }
+        "diff-cohort" => {
+            if cohort_paths.len() < 2 {
+                return Err(StreamError::InvalidArgument(
+                    "diff-cohort requires at least 2 archives via -i or --archives".to_string(),
+                ));
+            }
+            let mut opened = Vec::with_capacity(cohort_paths.len());
+            for p in &cohort_paths {
+                let (footer, total_len, footer_io) =
+                    if p.starts_with("http://") || p.starts_with("https://") {
+                        let a = IndexedArchive::open(HttpRangeSource::connect(p)?)?;
+                        let t = a.source().total_len()?;
+                        let f_io = t.saturating_sub(a.trailer().footer_offset);
+                        (a.footer().clone(), t, f_io)
+                    } else {
+                        let a = IndexedArchive::open(FileRangeSource::open(p)?)?;
+                        let t = a.source().total_len()?;
+                        let f_io = t.saturating_sub(a.trailer().footer_offset);
+                        (a.footer().clone(), t, f_io)
+                    };
+                opened.push((p.clone(), footer, total_len, footer_io));
+            }
+            let refs: Vec<(&str, &v4proto::container::v1::V4FooterIndex, u64, u64)> = opened
+                .iter()
+                .map(|(p, f, t, fio)| (p.as_str(), f, *t, *fio))
+                .collect();
+            let summary = diff_cohort_footers(&refs, strict_bytes)?;
+            if json_output {
+                let json = serde_json::to_string_pretty(&summary)
+                    .map_err(|e| StreamError::Format(e.to_string()))?;
+                println!("{json}");
+            } else {
+                println!(
+                    "mode={} archives={} unique_frames={} core={} accessory={} singleton={}",
+                    summary.fingerprint_mode,
+                    summary.archive_count,
+                    summary.total_unique_frames,
+                    summary.core_frames_all,
+                    summary.accessory_frames,
+                    summary.singleton_frames
+                );
+                for pm in &summary.pairwise {
+                    println!(
+                        "pair={} <-> {} shared={}/{} frame_jaccard={:.4} skip_a={:.2}% skip_b={:.2}%",
+                        pm.label_a,
+                        pm.label_b,
+                        pm.shared_frames,
+                        pm.union_frames,
+                        pm.frame_jaccard,
+                        pm.stage2_skip_pct_a,
+                        pm.stage2_skip_pct_b
+                    );
                 }
             }
             Ok(())
