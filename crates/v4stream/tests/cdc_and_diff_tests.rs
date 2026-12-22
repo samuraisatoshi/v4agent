@@ -363,3 +363,108 @@ fn v4stream_diff_cli_json_and_extract_divergent() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn diff_pairs_bare_genbank_accessions_via_sketch_and_fingerprint() {
+    let seq1 = make_random_dna(0xAAAA_1111, 200_000);
+    let seq2 = make_random_dna(0xBBBB_2222, 180_000);
+    let mut seq1_het = seq1.clone();
+    for pos in (500..seq1_het.len()).step_by(1000) {
+        seq1_het[pos] = match seq1_het[pos] {
+            b'A' => b'G',
+            b'G' => b'A',
+            b'C' => b'T',
+            _ => b'C',
+        };
+    }
+    let mut seq2_het = seq2.clone();
+    for pos in (500..seq2_het.len()).step_by(1000) {
+        seq2_het[pos] = match seq2_het[pos] {
+            b'A' => b'G',
+            b'G' => b'A',
+            b'C' => b'T',
+            _ => b'C',
+        };
+    }
+
+    let opts = CompressOptions {
+        frame_size_bytes: 32 * 1024,
+        keyframe_interval: 1,
+        cdc: true,
+        ..CompressOptions::default()
+    };
+
+    let fa_het = wrap_fasta(&[("CP139546.2", &seq1), ("CP139547.2", &seq2)], 60);
+    let fb_het = wrap_fasta(&[("CP139511.2", &seq2_het), ("CP139512.2", &seq1_het)], 60);
+    let mut arc_a = Vec::new();
+    let mut arc_b = Vec::new();
+    let footer_a = compress_stream(fa_het.as_slice(), &mut arc_a, &opts).expect("comp a");
+    let footer_b = compress_stream(fb_het.as_slice(), &mut arc_b, &opts).expect("comp b");
+    let summary_sk = diff_footers(
+        &footer_a,
+        arc_a.len() as u64,
+        1024,
+        &footer_b,
+        arc_b.len() as u64,
+        1024,
+        &DiffOptions::default(),
+    );
+    assert_eq!(summary_sk.matched_records, 2);
+    assert_eq!(summary_sk.content_matched_records, 2);
+    let pair1 = summary_sk
+        .record_diffs
+        .iter()
+        .find(|d| d.accession_a.as_deref() == Some("CP139546.2"))
+        .expect("pair 1");
+    assert_eq!(pair1.accession_b.as_deref(), Some("CP139512.2"));
+    assert_eq!(pair1.pairing_method, "kmer-sketch");
+    assert!(pair1.estimated_ani_pct.unwrap() >= 99.4);
+    let pair2 = summary_sk
+        .record_diffs
+        .iter()
+        .find(|d| d.accession_a.as_deref() == Some("CP139547.2"))
+        .expect("pair 2");
+    assert_eq!(pair2.accession_b.as_deref(), Some("CP139511.2"));
+    assert_eq!(pair2.pairing_method, "kmer-sketch");
+
+    let fa_id = wrap_fasta(&[("CP139546.2", &seq1), ("CP139547.2", &seq2)], 60);
+    let mut seq1_mut = seq1.clone();
+    seq1_mut[100] = if seq1_mut[100] == b'A' { b'T' } else { b'A' };
+    let fb_id = wrap_fasta(&[("CP139511.2", &seq2), ("CP139512.2", &seq1_mut)], 60);
+    let mut arc_c = Vec::new();
+    let mut arc_d = Vec::new();
+    let mut fc = compress_stream(fa_id.as_slice(), &mut arc_c, &opts).expect("comp c");
+    let mut fd = compress_stream(fb_id.as_slice(), &mut arc_d, &opts).expect("comp d");
+    for r in &mut fc.records {
+        r.kmer_sketch.clear();
+    }
+    for r in &mut fd.records {
+        r.kmer_sketch.clear();
+    }
+    let summary_fp = diff_footers(
+        &fc,
+        arc_c.len() as u64,
+        1024,
+        &fd,
+        arc_d.len() as u64,
+        1024,
+        &DiffOptions::default(),
+    );
+    assert_eq!(summary_fp.matched_records, 2);
+    assert_eq!(summary_fp.content_matched_records, 2);
+    let seq2_pair = summary_fp
+        .record_diffs
+        .iter()
+        .find(|d| d.accession_a.as_deref() == Some("CP139547.2"))
+        .expect("seq2 fp pair");
+    assert_eq!(seq2_pair.accession_b.as_deref(), Some("CP139511.2"));
+    assert_eq!(seq2_pair.pairing_method, "frame-fingerprint");
+    assert!(seq2_pair.identical_frames >= 2);
+    let changed = summary_fp
+        .record_diffs
+        .iter()
+        .find(|d| d.accession_a.as_deref() == Some("CP139546.2"))
+        .expect("changed fp pair");
+    assert_eq!(changed.accession_b.as_deref(), Some("CP139512.2"));
+    assert_eq!(changed.pairing_method, "frame-fingerprint");
+}

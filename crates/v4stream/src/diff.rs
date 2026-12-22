@@ -19,6 +19,7 @@ pub struct RecordDiffEntry {
     pub accession_a: Option<String>,
     pub accession_b: Option<String>,
     pub status: String,
+    pub pairing_method: String,
     pub frames_a: usize,
     pub frames_b: usize,
     pub identical_frames: usize,
@@ -47,6 +48,7 @@ pub struct ArchiveDiffSummary {
     pub total_records_a: usize,
     pub total_records_b: usize,
     pub matched_records: usize,
+    pub content_matched_records: usize,
     pub identical_records: usize,
     pub changed_records: usize,
     pub only_in_a_records: usize,
@@ -229,10 +231,13 @@ fn is_valid_chr_id(tok: &str) -> bool {
 fn match_records(
     recs_a: &[RecordIndexEntry],
     recs_b: &[RecordIndexEntry],
-) -> (Vec<(usize, usize)>, Vec<usize>, Vec<usize>) {
+    lookup_a: &BTreeMap<u32, &FrameEntry>,
+    lookup_b: &BTreeMap<u32, &FrameEntry>,
+    mode: FingerprintMode,
+) -> (Vec<(usize, usize, &'static str)>, Vec<usize>, Vec<usize>) {
     let mut matched_a = vec![false; recs_a.len()];
     let mut matched_b = vec![false; recs_b.len()];
-    let mut pairs = Vec::new();
+    let mut pairs: Vec<(usize, usize, &'static str)> = Vec::new();
 
     let mut b_exact: BTreeMap<&str, VecDeque<usize>> = BTreeMap::new();
     for (bi, rec) in recs_b.iter().enumerate() {
@@ -243,7 +248,7 @@ fn match_records(
             if let Some(bi) = q.pop_front() {
                 matched_a[ai] = true;
                 matched_b[bi] = true;
-                pairs.push((ai, bi));
+                pairs.push((ai, bi, "exact-accession"));
             }
         }
     }
@@ -274,7 +279,7 @@ fn match_records(
                     let bi = b_list[0];
                     matched_a[ai] = true;
                     matched_b[bi] = true;
-                    pairs.push((ai, bi));
+                    pairs.push((ai, bi, "normalized-accession"));
                 }
             }
         }
@@ -304,13 +309,92 @@ fn match_records(
                     let bi = b_list[0];
                     matched_a[ai] = true;
                     matched_b[bi] = true;
-                    pairs.push((ai, bi));
+                    pairs.push((ai, bi, "chromosome-token"));
                 }
             }
         }
     }
 
-    pairs.sort_by_key(|&(ai, _)| ai);
+    let mut fp_to_b: BTreeMap<FrameFingerprint, Vec<usize>> = BTreeMap::new();
+    for (bi, rec) in recs_b.iter().enumerate() {
+        if !matched_b[bi] {
+            let unique_fps: BTreeSet<FrameFingerprint> = record_frames(rec, lookup_b)
+                .into_iter()
+                .map(|f| frame_fingerprint(f, mode))
+                .collect();
+            for fp in unique_fps {
+                fp_to_b.entry(fp).or_default().push(bi);
+            }
+        }
+    }
+    let mut fp_candidates: Vec<(usize, u64, usize, usize)> = Vec::new();
+    for (ai, rec) in recs_a.iter().enumerate() {
+        if !matched_a[ai] {
+            let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
+            let unique_fps: BTreeSet<FrameFingerprint> = record_frames(rec, lookup_a)
+                .into_iter()
+                .map(|f| frame_fingerprint(f, mode))
+                .collect();
+            for fp in unique_fps {
+                if let Some(bs) = fp_to_b.get(&fp) {
+                    for &bi in bs {
+                        *counts.entry(bi).or_insert(0) += 1;
+                    }
+                }
+            }
+            for (bi, shared) in counts {
+                let diff_bases = rec.base_count.abs_diff(recs_b[bi].base_count);
+                fp_candidates.push((shared, diff_bases, ai, bi));
+            }
+        }
+    }
+    fp_candidates.sort_by(|x, y| {
+        y.0.cmp(&x.0)
+            .then_with(|| x.1.cmp(&y.1))
+            .then_with(|| x.2.cmp(&y.2))
+            .then_with(|| x.3.cmp(&y.3))
+    });
+    for (_, _, ai, bi) in fp_candidates {
+        if !matched_a[ai] && !matched_b[bi] {
+            matched_a[ai] = true;
+            matched_b[bi] = true;
+            pairs.push((ai, bi, "frame-fingerprint"));
+        }
+    }
+
+    let mut sk_candidates: Vec<(f64, usize, usize)> = Vec::new();
+    for (ai, ra) in recs_a.iter().enumerate() {
+        if matched_a[ai] || ra.kmer_sketch.is_empty() {
+            continue;
+        }
+        for (bi, rb) in recs_b.iter().enumerate() {
+            if matched_b[bi] || rb.kmer_sketch.is_empty() {
+                continue;
+            }
+            if let Some(j) = jaccard_similarity(&ra.kmer_sketch, &rb.kmer_sketch) {
+                let min_b = ra.base_count.min(rb.base_count) as f64;
+                let max_b = ra.base_count.max(rb.base_count).max(1) as f64;
+                if j >= 0.2 || (j >= 0.05 && (min_b / max_b) >= 0.1) {
+                    sk_candidates.push((j, ai, bi));
+                }
+            }
+        }
+    }
+    sk_candidates.sort_by(|x, y| {
+        y.0.partial_cmp(&x.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| x.1.cmp(&y.1))
+            .then_with(|| x.2.cmp(&y.2))
+    });
+    for (_, ai, bi) in sk_candidates {
+        if !matched_a[ai] && !matched_b[bi] {
+            matched_a[ai] = true;
+            matched_b[bi] = true;
+            pairs.push((ai, bi, "kmer-sketch"));
+        }
+    }
+
+    pairs.sort_by_key(|&(ai, _, _)| ai);
     let only_a = matched_a
         .iter()
         .enumerate()
@@ -594,7 +678,12 @@ pub fn diff_footers(
         .map(|f| (f.frame_index, f))
         .collect();
 
-    let (pairs, only_a, only_b) = match_records(&footer_a.records, &footer_b.records);
+    let (pairs, only_a, only_b) =
+        match_records(&footer_a.records, &footer_b.records, &lookup_a, &lookup_b, mode);
+    let content_matched_records = pairs
+        .iter()
+        .filter(|&&(_, _, method)| method == "frame-fingerprint" || method == "kmer-sketch")
+        .count();
     let mut identical_records = 0usize;
     let mut changed_records = 0usize;
     let mut identical_frames = 0usize;
@@ -616,7 +705,7 @@ pub fn diff_footers(
         }
     };
 
-    for &(ai, bi) in &pairs {
+    for &(ai, bi, method) in &pairs {
         let ra = &footer_a.records[ai];
         let rb = &footer_b.records[bi];
         let fa_list = record_frames(ra, &lookup_a);
@@ -677,6 +766,7 @@ pub fn diff_footers(
                 accession_a: Some(ra.accession.clone()),
                 accession_b: Some(rb.accession.clone()),
                 status: "changed".to_string(),
+                pairing_method: method.to_string(),
                 frames_a: fa_list.len(),
                 frames_b: fb_list.len(),
                 identical_frames: aligned.len(),
@@ -701,6 +791,7 @@ pub fn diff_footers(
             accession_a: Some(ra.accession.clone()),
             accession_b: None,
             status: "only_in_a".to_string(),
+            pairing_method: "only-in-a".to_string(),
             frames_a: fa_list.len(),
             frames_b: 0,
             identical_frames: 0,
@@ -724,6 +815,7 @@ pub fn diff_footers(
             accession_a: None,
             accession_b: Some(rb.accession.clone()),
             status: "only_in_b".to_string(),
+            pairing_method: "only-in-b".to_string(),
             frames_a: 0,
             frames_b: fb_list.len(),
             identical_frames: 0,
@@ -817,6 +909,7 @@ pub fn diff_footers(
         total_records_a: footer_a.records.len(),
         total_records_b: footer_b.records.len(),
         matched_records: pairs.len(),
+        content_matched_records,
         identical_records,
         changed_records,
         only_in_a_records: only_a.len(),
