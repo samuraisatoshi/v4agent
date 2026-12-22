@@ -129,6 +129,10 @@ pub struct ArchiveDiffReport {
     pub divergent_frame_indices_b: Vec<u32>,
     pub stage2_required_frame_indices_a: Vec<u32>,
     pub stage2_required_frame_indices_b: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sketch_jaccard: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_ani_pct: Option<f64>,
     pub truncated_record_diffs: bool,
     pub record_diffs: Vec<RecordDiffEntry>,
 }
@@ -597,6 +601,8 @@ impl ControlPlane {
             divergent_frame_indices_b: summary.divergent_frame_indices_b,
             stage2_required_frame_indices_a: summary.stage2_required_frame_indices_a,
             stage2_required_frame_indices_b: summary.stage2_required_frame_indices_b,
+            sketch_jaccard: summary.sketch_jaccard,
+            estimated_ani_pct: summary.estimated_ani_pct,
             truncated_record_diffs: summary.truncated_record_diffs,
             record_diffs: summary.record_diffs,
         };

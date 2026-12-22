@@ -17,6 +17,7 @@ use crate::fast::{
     compress_fast_frame, decompress_fast_frame, inspect_fast_frame_header, FAST_HEADER_BYTES,
     FAST_MAGIC,
 };
+use crate::sketch::{sketch_sequence, KmerSketcher};
 
 const V4ZIP_MAGIC: [u8; 8] = *b"V4ZIPNEW";
 
@@ -41,6 +42,7 @@ pub struct StreamEncoder {
     cur_first_record_index: u32,
     cur_record_count: u32,
     active_fasta_record_pos: Option<usize>,
+    active_fasta_sketcher: Option<KmerSketcher>,
     next_record_index: u32,
     active_founder: Option<ActiveFounder>,
     frame_entries: Vec<FrameEntry>,
@@ -75,6 +77,7 @@ impl StreamEncoder {
             cur_first_record_index: 0,
             cur_record_count: 0,
             active_fasta_record_pos: None,
+            active_fasta_sketcher: None,
             next_record_index: 0,
             active_founder: None,
             frame_entries: Vec::new(),
@@ -254,6 +257,7 @@ impl StreamEncoder {
                 base_count: rec.base_count,
                 mate_pair_group: 0,
                 mate_role: 0,
+                kmer_sketch: rec.kmer_sketch,
             });
         }
 
@@ -265,7 +269,12 @@ impl StreamEncoder {
     fn process_line(&mut self, line: &[u8]) -> Result<(), StreamError> {
         if !self.opts.fastq {
             if line.first() == Some(&b'>') {
-                self.active_fasta_record_pos = None;
+                if let (Some(pos), Some(sk)) = (
+                    self.active_fasta_record_pos.take(),
+                    self.active_fasta_sketcher.take(),
+                ) {
+                    self.record_entries[pos].kmer_sketch = sk.finalize();
+                }
                 self.pending_continuation = false;
                 let should_flush = if self.opts.cdc {
                     !self.cur_bytes.is_empty()
@@ -309,8 +318,10 @@ impl StreamEncoder {
                     base_count: 0,
                     mate_pair_group: 0,
                     mate_role: 0,
+                    kmer_sketch: Vec::new(),
                 });
                 self.active_fasta_record_pos = Some(pos);
+                self.active_fasta_sketcher = Some(KmerSketcher::default());
                 self.cur_record_count += 1;
                 self.next_record_index += 1;
             } else {
@@ -319,6 +330,9 @@ impl StreamEncoder {
                         "FASTA stream must begin with '>' header".to_string(),
                     ));
                 };
+                if let Some(sk) = self.active_fasta_sketcher.as_mut() {
+                    sk.update_seq(line_content(line));
+                }
                 if !self.opts.cdc {
                     if !self.cur_bytes.is_empty()
                         && self.cur_bases > 0
@@ -451,6 +465,11 @@ impl StreamEncoder {
                     base_count: bases,
                     frame_span: 1,
                     tags,
+                    kmer_sketch: if bases >= 512 {
+                        sketch_sequence(seq_content)
+                    } else {
+                        Vec::new()
+                    },
                 });
                 self.cur_bases += bases;
                 self.cur_record_count += 1;
@@ -515,7 +534,12 @@ impl StreamEncoder {
         if self.opts.fastq && !self.fastq_lines.is_empty() {
             return Err(StreamError::Format("truncated FASTQ record".to_string()));
         }
-        self.active_fasta_record_pos = None;
+        if let (Some(pos), Some(sk)) = (
+            self.active_fasta_record_pos.take(),
+            self.active_fasta_sketcher.take(),
+        ) {
+            self.record_entries[pos].kmer_sketch = sk.finalize();
+        }
         self.emit_chunk()?;
         self.active_founder = None;
 

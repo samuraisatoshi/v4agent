@@ -91,6 +91,7 @@ fn sample_footer() -> V4FooterIndex {
                 base_count: 1024,
                 mate_pair_group: 0,
                 mate_role: 0,
+                kmer_sketch: Vec::new(),
             },
             RecordIndexEntry {
                 record_index: 1,
@@ -103,6 +104,7 @@ fn sample_footer() -> V4FooterIndex {
                 base_count: 1024,
                 mate_pair_group: 0,
                 mate_role: 0,
+                kmer_sketch: Vec::new(),
             },
         ],
         tag_postings: vec![

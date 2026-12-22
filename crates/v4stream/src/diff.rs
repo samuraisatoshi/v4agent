@@ -5,6 +5,7 @@ use v4proto::container::v1::{FrameEntry, RecordIndexEntry, V4FooterIndex};
 
 use crate::error::StreamError;
 use crate::index::{ByteRangeSource, IndexedArchive};
+use crate::sketch::{jaccard_similarity, mash_ani_pct, merge_sketches, SKETCH_K, SKETCH_SIZE};
 
 #[derive(Debug, Clone, Default)]
 pub struct DiffOptions {
@@ -12,7 +13,7 @@ pub struct DiffOptions {
     pub max_record_diffs: Option<usize>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordDiffEntry {
     pub accession_a: Option<String>,
@@ -25,6 +26,10 @@ pub struct RecordDiffEntry {
     pub divergent_frames_b: usize,
     pub bases_a: u64,
     pub bases_b: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sketch_jaccard: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_ani_pct: Option<f64>,
     pub divergent_frame_indices_a: Vec<u32>,
     pub divergent_frame_indices_b: Vec<u32>,
 }
@@ -67,6 +72,10 @@ pub struct ArchiveDiffSummary {
     pub divergent_frame_indices_b: Vec<u32>,
     pub stage2_required_frame_indices_a: Vec<u32>,
     pub stage2_required_frame_indices_b: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sketch_jaccard: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_ani_pct: Option<f64>,
     pub truncated_record_diffs: bool,
     pub record_diffs: Vec<RecordDiffEntry>,
 }
@@ -662,6 +671,8 @@ pub fn diff_footers(
             identical_records += 1;
         } else {
             changed_records += 1;
+            let sk_j = jaccard_similarity(&ra.kmer_sketch, &rb.kmer_sketch);
+            let sk_ani = sk_j.map(|j| mash_ani_pct(j, SKETCH_K));
             push_diff(RecordDiffEntry {
                 accession_a: Some(ra.accession.clone()),
                 accession_b: Some(rb.accession.clone()),
@@ -673,6 +684,8 @@ pub fn diff_footers(
                 divergent_frames_b: div_b.len(),
                 bases_a: ra.base_count,
                 bases_b: rb.base_count,
+                sketch_jaccard: sk_j,
+                estimated_ani_pct: sk_ani,
                 divergent_frame_indices_a: div_a,
                 divergent_frame_indices_b: div_b,
             });
@@ -695,6 +708,8 @@ pub fn diff_footers(
             divergent_frames_b: 0,
             bases_a: ra.base_count,
             bases_b: 0,
+            sketch_jaccard: None,
+            estimated_ani_pct: None,
             divergent_frame_indices_a: div_a,
             divergent_frame_indices_b: Vec::new(),
         });
@@ -716,6 +731,8 @@ pub fn diff_footers(
             divergent_frames_b: div_b.len(),
             bases_a: 0,
             bases_b: rb.base_count,
+            sketch_jaccard: None,
+            estimated_ani_pct: None,
             divergent_frame_indices_a: Vec::new(),
             divergent_frame_indices_b: div_b,
         });
@@ -772,6 +789,23 @@ pub fn diff_footers(
         ((footer_io_bytes_b as f64 / archive_bytes_b as f64) * 100.0).clamp(0.0, 100.0)
     };
 
+    let pool_a: Vec<&[u64]> = footer_a
+        .records
+        .iter()
+        .map(|r| r.kmer_sketch.as_slice())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let pool_b: Vec<&[u64]> = footer_b
+        .records
+        .iter()
+        .map(|r| r.kmer_sketch.as_slice())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let merged_a = merge_sketches(&pool_a, SKETCH_SIZE);
+    let merged_b = merge_sketches(&pool_b, SKETCH_SIZE);
+    let archive_sketch_jaccard = jaccard_similarity(&merged_a, &merged_b);
+    let archive_estimated_ani = archive_sketch_jaccard.map(|j| mash_ani_pct(j, SKETCH_K));
+
     ArchiveDiffSummary {
         fingerprint_mode: mode.as_str().to_string(),
         archive_bytes_a,
@@ -808,6 +842,8 @@ pub fn diff_footers(
         divergent_frame_indices_b: divergent_set_b.into_iter().collect(),
         stage2_required_frame_indices_a,
         stage2_required_frame_indices_b,
+        sketch_jaccard: archive_sketch_jaccard,
+        estimated_ani_pct: archive_estimated_ani,
         truncated_record_diffs,
         record_diffs,
     }

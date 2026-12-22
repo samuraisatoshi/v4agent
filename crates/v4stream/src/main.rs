@@ -486,6 +486,9 @@ fn run_cli() -> Result<(), StreamError> {
                     summary.stage2_read_pct_b,
                     summary.bytes_skipped_pct_b
                 );
+                if let (Some(j), Some(ani)) = (summary.sketch_jaccard, summary.estimated_ani_pct) {
+                    println!("sketch_jaccard={j:.4} estimated_ani={ani:.2}%");
+                }
             }
             Ok(())
         }

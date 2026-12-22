@@ -7,6 +7,7 @@ pub mod http_range;
 pub mod index;
 pub mod paired;
 pub mod region;
+pub mod sketch;
 pub mod streaming;
 
 pub use diff::{
@@ -19,6 +20,10 @@ pub use http_range::HttpRangeSource;
 pub use index::{ByteRangeSource, FileRangeSource, IndexedArchive, MemoryRangeSource};
 pub use paired::{compress_paired_fastq, decompress_paired_fastq};
 pub use region::{parse_bed_regions, resolve_region_frames, GenomicRegion, ResolvedRegionFrames};
+pub use sketch::{
+    jaccard_similarity, mash_ani_pct, merge_sketches, sketch_sequence, KmerSketcher, SKETCH_K,
+    SKETCH_SIZE,
+};
 pub use streaming::{StreamDecoder, StreamEncoder};
 pub use v4proto::{FOOTER_MAGIC, FOOTER_TRAILER_BYTES};
 

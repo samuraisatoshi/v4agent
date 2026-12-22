@@ -376,6 +376,7 @@ pub fn compress_stream<R: Read, W: Write>(
                 base_count: rec.base_count,
                 mate_pair_group: 0,
                 mate_role: 0,
+                kmer_sketch: rec.kmer_sketch.clone(),
             });
             for (k, v) in &rec.tags {
                 tag_map
