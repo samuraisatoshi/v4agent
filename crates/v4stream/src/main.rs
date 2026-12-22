@@ -6,9 +6,10 @@ use v4proto::read_footer_from_archive;
 use v4stream::chunker::TransparentReader;
 use v4stream::{
     compress_paired_fastq, compress_stream, decompress_paired_fastq, decompress_stream,
-    diff_indexed_archives, parse_bed_regions, ByteRangeSource, CompressOptions, CompressionProfile,
-    DiffOptions, FileRangeSource, GenomicRegion, HttpRangeSource, IndexedArchive, StreamDecoder,
-    StreamEncoder, StreamError,
+    diff_indexed_archives, parse_bed_regions, summarize_divergent_edits,
+    write_paired_divergent_fasta, ByteRangeSource, CompressOptions, CompressionProfile,
+    DiffOptions, EditSummaryOptions, FileRangeSource, GenomicRegion, HttpRangeSource,
+    IndexedArchive, StreamDecoder, StreamEncoder, StreamError,
 };
 
 fn parse_size_arg(raw: &str) -> Result<usize, StreamError> {
@@ -73,6 +74,8 @@ fn run_cli() -> Result<(), StreamError> {
     let mut json_output = false;
     let mut extract_div_a: Option<String> = None;
     let mut extract_div_b: Option<String> = None;
+    let mut emit_edits = false;
+    let mut paired_prefix: Option<String> = None;
 
     let mut i = 2usize;
     while i < args.len() {
@@ -184,6 +187,17 @@ fn run_cli() -> Result<(), StreamError> {
                     .clone();
             }
             "--strict-bytes" => strict_bytes = true,
+            "--emit-edits" => emit_edits = true,
+            "--paired-prefix" => {
+                i += 1;
+                paired_prefix = Some(
+                    args.get(i)
+                        .ok_or_else(|| {
+                            StreamError::InvalidArgument("missing --paired-prefix value".to_string())
+                        })?
+                        .clone(),
+                );
+            }
             "--json" => json_output = true,
             "--extract-divergent-a" => {
                 i += 1;
@@ -377,7 +391,7 @@ fn run_cli() -> Result<(), StreamError> {
                 archive_a_path.starts_with("http://") || archive_a_path.starts_with("https://");
             let is_http_b =
                 archive_b_path.starts_with("http://") || archive_b_path.starts_with("https://");
-            let summary = match (is_http_a, is_http_b) {
+            let (summary, edits_summary) = match (is_http_a, is_http_b) {
                 (false, false) => {
                     let aa = IndexedArchive::open(FileRangeSource::open(&archive_a_path)?)?;
                     let ab = IndexedArchive::open(FileRangeSource::open(&archive_b_path)?)?;
@@ -392,7 +406,20 @@ fn run_cli() -> Result<(), StreamError> {
                         &s.divergent_frame_indices_b,
                         extract_div_b.as_deref(),
                     )?;
-                    s
+                    write_paired_if_requested(&aa, &ab, strict_bytes, paired_prefix.as_deref())?;
+                    let e = if emit_edits {
+                        Some(summarize_divergent_edits(
+                            &aa,
+                            &ab,
+                            &EditSummaryOptions {
+                                strict_bytes,
+                                ..Default::default()
+                            },
+                        )?)
+                    } else {
+                        None
+                    };
+                    (s, e)
                 }
                 (true, true) => {
                     let aa = IndexedArchive::open(HttpRangeSource::connect(&archive_a_path)?)?;
@@ -408,7 +435,20 @@ fn run_cli() -> Result<(), StreamError> {
                         &s.divergent_frame_indices_b,
                         extract_div_b.as_deref(),
                     )?;
-                    s
+                    write_paired_if_requested(&aa, &ab, strict_bytes, paired_prefix.as_deref())?;
+                    let e = if emit_edits {
+                        Some(summarize_divergent_edits(
+                            &aa,
+                            &ab,
+                            &EditSummaryOptions {
+                                strict_bytes,
+                                ..Default::default()
+                            },
+                        )?)
+                    } else {
+                        None
+                    };
+                    (s, e)
                 }
                 (true, false) => {
                     let aa = IndexedArchive::open(HttpRangeSource::connect(&archive_a_path)?)?;
@@ -424,7 +464,20 @@ fn run_cli() -> Result<(), StreamError> {
                         &s.divergent_frame_indices_b,
                         extract_div_b.as_deref(),
                     )?;
-                    s
+                    write_paired_if_requested(&aa, &ab, strict_bytes, paired_prefix.as_deref())?;
+                    let e = if emit_edits {
+                        Some(summarize_divergent_edits(
+                            &aa,
+                            &ab,
+                            &EditSummaryOptions {
+                                strict_bytes,
+                                ..Default::default()
+                            },
+                        )?)
+                    } else {
+                        None
+                    };
+                    (s, e)
                 }
                 (false, true) => {
                     let aa = IndexedArchive::open(FileRangeSource::open(&archive_a_path)?)?;
@@ -440,10 +493,42 @@ fn run_cli() -> Result<(), StreamError> {
                         &s.divergent_frame_indices_b,
                         extract_div_b.as_deref(),
                     )?;
-                    s
+                    write_paired_if_requested(&aa, &ab, strict_bytes, paired_prefix.as_deref())?;
+                    let e = if emit_edits {
+                        Some(summarize_divergent_edits(
+                            &aa,
+                            &ab,
+                            &EditSummaryOptions {
+                                strict_bytes,
+                                ..Default::default()
+                            },
+                        )?)
+                    } else {
+                        None
+                    };
+                    (s, e)
                 }
             };
-            if json_output {
+            if let Some(edits) = edits_summary {
+                if json_output {
+                    let combined = serde_json::json!({
+                        "diff": summary,
+                        "edits": edits,
+                    });
+                    let json = serde_json::to_string_pretty(&combined)
+                        .map_err(|e| StreamError::Format(e.to_string()))?;
+                    println!("{json}");
+                } else {
+                    println!(
+                        "blocks={} subs={} ins={} del={} structural_skipped={}",
+                        edits.blocks_analyzed,
+                        edits.total_substitutions,
+                        edits.total_insertions,
+                        edits.total_deletions,
+                        edits.structural_blocks_skipped
+                    );
+                }
+            } else if json_output {
                 let json = serde_json::to_string_pretty(&summary)
                     .map_err(|e| StreamError::Format(e.to_string()))?;
                 println!("{json}");
@@ -599,6 +684,21 @@ fn extract_divergent_if_requested<S: ByteRangeSource>(
         writer.write_all(&payload)?;
     }
     writer.flush()?;
+    Ok(())
+}
+
+fn write_paired_if_requested<SA: ByteRangeSource, SB: ByteRangeSource>(
+    archive_a: &IndexedArchive<SA>,
+    archive_b: &IndexedArchive<SB>,
+    strict_bytes: bool,
+    prefix: Option<&str>,
+) -> Result<(), StreamError> {
+    let Some(pfx) = prefix else {
+        return Ok(());
+    };
+    let mut wa = open_output(&format!("{pfx}.a.fa"))?;
+    let mut wb = open_output(&format!("{pfx}.b.fa"))?;
+    let _ = write_paired_divergent_fasta(archive_a, archive_b, strict_bytes, &mut wa, &mut wb)?;
     Ok(())
 }
 

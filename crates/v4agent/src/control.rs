@@ -10,8 +10,9 @@ use v4proto::agent::v1::{
 use v4proto::container::v1::{FrameKind, OntologicalDeltaSummary, SequenceFormat, V4FooterIndex};
 use v4proto::{canonicalize_manifest, canonicalize_ticket, encode_manifest_protojson};
 use v4stream::{
-    diff_archives, resolve_region_frames, DiffOptions, FileRangeSource, GenomicRegion,
-    HttpRangeSource, IndexedArchive, RecordDiffEntry, StreamError,
+    diff_archives, resolve_region_frames, summarize_divergent_edits, ArchiveEditSummary,
+    DiffOptions, EditSummaryOptions, FileRangeSource, GenomicRegion, HttpRangeSource,
+    IndexedArchive, RecordDiffEntry, StreamError,
 };
 
 use crate::error::{AgentError, AgentErrorCode};
@@ -612,6 +613,91 @@ impl ControlPlane {
             .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))?;
         self.enforce_response_limit(&encoded)?;
         Ok(report)
+    }
+
+    pub fn summarize_divergent_edits(
+        &self,
+        archive_a: &str,
+        archive_b: &str,
+        strict_bytes: bool,
+        max_blocks: Option<usize>,
+        max_events_per_block: Option<usize>,
+    ) -> Result<ArchiveEditSummary, AgentError> {
+        let resolved_a = resolve_archive_path(archive_a)?;
+        let resolved_b = resolve_archive_path(archive_b)?;
+        let opts = EditSummaryOptions {
+            strict_bytes,
+            max_blocks: Some(max_blocks.unwrap_or(64)),
+            max_events_per_block: max_events_per_block.unwrap_or(64),
+        };
+        let is_http_a = resolved_a.starts_with("http://") || resolved_a.starts_with("https://");
+        let is_http_b = resolved_b.starts_with("http://") || resolved_b.starts_with("https://");
+        let summary = match (is_http_a, is_http_b) {
+            (false, false) => {
+                let aa = IndexedArchive::open(
+                    FileRangeSource::open(&resolved_a).map_err(|e| map_open_error(e, archive_a))?,
+                )
+                .map_err(|e| map_open_error(e, archive_a))?;
+                let ab = IndexedArchive::open(
+                    FileRangeSource::open(&resolved_b).map_err(|e| map_open_error(e, archive_b))?,
+                )
+                .map_err(|e| map_open_error(e, archive_b))?;
+                summarize_divergent_edits(&aa, &ab, &opts)
+            }
+            (true, true) => {
+                let aa = IndexedArchive::open(
+                    HttpRangeSource::connect(&resolved_a)
+                        .map_err(|e| map_open_error(e, archive_a))?,
+                )
+                .map_err(|e| map_open_error(e, archive_a))?;
+                let ab = IndexedArchive::open(
+                    HttpRangeSource::connect(&resolved_b)
+                        .map_err(|e| map_open_error(e, archive_b))?,
+                )
+                .map_err(|e| map_open_error(e, archive_b))?;
+                summarize_divergent_edits(&aa, &ab, &opts)
+            }
+            (true, false) => {
+                let aa = IndexedArchive::open(
+                    HttpRangeSource::connect(&resolved_a)
+                        .map_err(|e| map_open_error(e, archive_a))?,
+                )
+                .map_err(|e| map_open_error(e, archive_a))?;
+                let ab = IndexedArchive::open(
+                    FileRangeSource::open(&resolved_b).map_err(|e| map_open_error(e, archive_b))?,
+                )
+                .map_err(|e| map_open_error(e, archive_b))?;
+                summarize_divergent_edits(&aa, &ab, &opts)
+            }
+            (false, true) => {
+                let aa = IndexedArchive::open(
+                    FileRangeSource::open(&resolved_a).map_err(|e| map_open_error(e, archive_a))?,
+                )
+                .map_err(|e| map_open_error(e, archive_a))?;
+                let ab = IndexedArchive::open(
+                    HttpRangeSource::connect(&resolved_b)
+                        .map_err(|e| map_open_error(e, archive_b))?,
+                )
+                .map_err(|e| map_open_error(e, archive_b))?;
+                summarize_divergent_edits(&aa, &ab, &opts)
+            }
+        }
+        .map_err(|e| AgentError::new(AgentErrorCode::ErrInvalidParams, e.to_string()))?;
+
+        let total_decoded = summary.decoded_bytes_a.saturating_add(summary.decoded_bytes_b);
+        if total_decoded > self.limits.max_decoded_bytes {
+            return Err(AgentError::new(
+                AgentErrorCode::ErrBudgetExceeded,
+                format!(
+                    "decoded divergent bytes {} exceed max_decoded_bytes {}",
+                    total_decoded, self.limits.max_decoded_bytes
+                ),
+            ));
+        }
+        let encoded = serde_json::to_string(&summary)
+            .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))?;
+        self.enforce_response_limit(&encoded)?;
+        Ok(summary)
     }
 
     pub fn issue_slice_ticket(

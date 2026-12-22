@@ -93,7 +93,7 @@ fn mcp_stage1_tools_and_zero_raw_dna() {
     )
     .expect("json");
     let tools = list_resp["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 6);
 
     let inspect_raw = server
         .handle_line(
@@ -476,4 +476,73 @@ fn frame_indices_ticket_closure_and_error_handling() {
         .expect("bad ticket");
     let bad_val: Value = serde_json::from_str(&bad_raw).unwrap();
     assert_eq!(bad_val["error"]["data"]["errorCode"], "ERR_INVALID_PARAMS");
+}
+
+#[test]
+fn mcp_summarize_divergent_edits_compact_and_bounded() {
+    let tmp = TempDirGuard::new("v4agent_edits_mcp");
+    let path_a = tmp.path.join("a.v4z");
+    let path_b = tmp.path.join("b.v4z");
+
+    let mut seq_a = Vec::with_capacity(40_000);
+    for i in 0..40_000usize {
+        seq_a.push(b"ACGT"[(i * 7 + (i / 11) * 3) % 4]);
+    }
+    let mut seq_b = seq_a.clone();
+    seq_b[15_000] = match seq_b[15_000] {
+        b'A' => b'G',
+        _ => b'A',
+    };
+
+    let mut fa = Vec::new();
+    let mut fb = Vec::new();
+    fa.extend_from_slice(b">chr1\n");
+    fb.extend_from_slice(b">chr1\n");
+    for r in seq_a.chunks(80) {
+        fa.extend_from_slice(r);
+        fa.push(b'\n');
+    }
+    for r in seq_b.chunks(80) {
+        fb.extend_from_slice(r);
+        fb.push(b'\n');
+    }
+    let opts = CompressOptions {
+        frame_size_bytes: 8 * 1024,
+        keyframe_interval: 1,
+        cdc: true,
+        ..Default::default()
+    };
+    let mut arc_a = Vec::new();
+    let mut arc_b = Vec::new();
+    compress_stream(fa.as_slice(), &mut arc_a, &opts).expect("comp a");
+    compress_stream(fb.as_slice(), &mut arc_b, &opts).expect("comp b");
+    fs::write(&path_a, &arc_a).expect("write a");
+    fs::write(&path_b, &arc_b).expect("write b");
+
+    let server = McpServer::new(ControlPlane::new(ControlLimits::default()));
+    let resp = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "summarize_divergent_edits",
+                    "arguments": {
+                        "archiveA": path_a.to_string_lossy(),
+                        "archiveB": path_b.to_string_lossy()
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("resp");
+    let txt = serde_json::from_str::<Value>(&resp).unwrap()["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let body: Value = serde_json::from_str(&txt).unwrap();
+    assert!(body["blocksAnalyzed"].as_u64().unwrap() >= 1);
+    assert_eq!(body["totalSubstitutions"], 1);
+    assert_eq!(body["structuralBlocksSkipped"], 0);
 }

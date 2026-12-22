@@ -67,6 +67,16 @@ struct DiffArchivesInput {
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
+struct SummarizeEditsInput {
+    archive_a: String,
+    archive_b: String,
+    strict_bytes: bool,
+    max_blocks: Option<usize>,
+    max_events_per_block: Option<usize>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
 struct IssueSliceTicketInput {
     archive_uri: String,
     accessions: Vec<String>,
@@ -341,6 +351,34 @@ impl ConnectServer {
                     input.strict_bytes,
                     input.max_record_diffs,
                     input.max_frame_indices,
+                ) {
+                    Ok(report) => {
+                        let json = serde_json::to_string(&report).unwrap_or_default();
+                        write_http_response(&mut socket, 200, "application/json", json.as_bytes())
+                            .await
+                    }
+                    Err(err) => write_agent_error(&mut socket, err).await,
+                }
+            }
+            "/v4proto.agent.v1.ControlPlane/SummarizeDivergentEdits" => {
+                let input: SummarizeEditsInput = match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return write_json_error(
+                            &mut socket,
+                            400,
+                            "invalid_argument",
+                            &e.to_string(),
+                        )
+                        .await;
+                    }
+                };
+                match self.control.summarize_divergent_edits(
+                    &input.archive_a,
+                    &input.archive_b,
+                    input.strict_bytes,
+                    input.max_blocks,
+                    input.max_events_per_block,
                 ) {
                     Ok(report) => {
                         let json = serde_json::to_string(&report).unwrap_or_default();

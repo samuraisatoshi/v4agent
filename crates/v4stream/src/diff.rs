@@ -657,6 +657,132 @@ fn compute_stage2_io(
     )
 }
 
+pub(crate) struct DivergentFrameRun {
+    pub accession_a: String,
+    pub accession_b: String,
+    pub record_a: RecordIndexEntry,
+    pub record_b: RecordIndexEntry,
+    pub frame_indices_a: Vec<u32>,
+    pub frame_indices_b: Vec<u32>,
+    pub start_base_a: u64,
+    pub start_base_b: u64,
+}
+
+fn frame_base_prefix_in_record(
+    rec: &RecordIndexEntry,
+    frame_list: &[&FrameEntry],
+    lookup: &BTreeMap<u32, &FrameEntry>,
+    footer: &V4FooterIndex,
+) -> Vec<u64> {
+    let mut offsets = Vec::with_capacity(frame_list.len());
+    let mut running = 0u64;
+    for (idx, f) in frame_list.iter().enumerate() {
+        offsets.push(running);
+        let here = if frame_list.len() == 1 {
+            rec.base_count
+        } else if idx == 0 {
+            let mut earlier = 0u64;
+            if f.fasta_continuation && f.first_record_index < rec.record_index {
+                if let Some(prev) = footer
+                    .records
+                    .iter()
+                    .find(|r| r.record_index == f.first_record_index)
+                {
+                    let prev_frames = record_frames(prev, lookup);
+                    let prev_offs = frame_base_prefix_in_record(prev, &prev_frames, lookup, footer);
+                    if let Some(pos) = prev_frames.iter().position(|pf| pf.frame_index == f.frame_index) {
+                        let used = prev_offs[pos];
+                        earlier = earlier.saturating_add(prev.base_count.saturating_sub(used));
+                    }
+                }
+            }
+            let same_earlier: u64 = footer
+                .records
+                .iter()
+                .filter(|o| o.first_frame_index == f.frame_index && o.record_index < rec.record_index)
+                .map(|o| o.base_count)
+                .sum();
+            f.dna_bases.saturating_sub(earlier.saturating_add(same_earlier))
+        } else if idx + 1 == frame_list.len() {
+            rec.base_count.saturating_sub(running)
+        } else {
+            f.dna_bases
+        };
+        running = running.saturating_add(here);
+    }
+    offsets
+}
+
+pub(crate) fn compute_divergent_runs(
+    footer_a: &V4FooterIndex,
+    footer_b: &V4FooterIndex,
+    strict_bytes: bool,
+) -> Vec<DivergentFrameRun> {
+    let mode = select_fingerprint_mode(footer_a, footer_b, strict_bytes);
+    let lookup_a: BTreeMap<u32, &FrameEntry> = footer_a
+        .frames
+        .iter()
+        .map(|f| (f.frame_index, f))
+        .collect();
+    let lookup_b: BTreeMap<u32, &FrameEntry> = footer_b
+        .frames
+        .iter()
+        .map(|f| (f.frame_index, f))
+        .collect();
+    let (pairs, _, _) =
+        match_records(&footer_a.records, &footer_b.records, &lookup_a, &lookup_b, mode);
+
+    let mut runs = Vec::new();
+    for (ai, bi, _) in pairs {
+        let ra = &footer_a.records[ai];
+        let rb = &footer_b.records[bi];
+        let fa_list = record_frames(ra, &lookup_a);
+        let fb_list = record_frames(rb, &lookup_b);
+        let fps_a: Vec<FrameFingerprint> =
+            fa_list.iter().map(|f| frame_fingerprint(f, mode)).collect();
+        let fps_b: Vec<FrameFingerprint> =
+            fb_list.iter().map(|f| frame_fingerprint(f, mode)).collect();
+        let aligned = align_frame_fingerprints(&fps_a, &fps_b);
+        let offs_a = frame_base_prefix_in_record(ra, &fa_list, &lookup_a, footer_a);
+        let offs_b = frame_base_prefix_in_record(rb, &fb_list, &lookup_b, footer_b);
+
+        let mut prev_a = 0usize;
+        let mut prev_b = 0usize;
+        for (aa, ab) in aligned
+            .into_iter()
+            .chain(std::iter::once((fa_list.len(), fb_list.len())))
+        {
+            if aa > prev_a || ab > prev_b {
+                let idxs_a: Vec<u32> = fa_list[prev_a..aa].iter().map(|f| f.frame_index).collect();
+                let idxs_b: Vec<u32> = fb_list[prev_b..ab].iter().map(|f| f.frame_index).collect();
+                let start_base_a = if prev_a < offs_a.len() {
+                    offs_a[prev_a] + 1
+                } else {
+                    ra.base_count + 1
+                };
+                let start_base_b = if prev_b < offs_b.len() {
+                    offs_b[prev_b] + 1
+                } else {
+                    rb.base_count + 1
+                };
+                runs.push(DivergentFrameRun {
+                    accession_a: ra.accession.clone(),
+                    accession_b: rb.accession.clone(),
+                    record_a: ra.clone(),
+                    record_b: rb.clone(),
+                    frame_indices_a: idxs_a,
+                    frame_indices_b: idxs_b,
+                    start_base_a,
+                    start_base_b,
+                });
+            }
+            prev_a = aa.saturating_add(1);
+            prev_b = ab.saturating_add(1);
+        }
+    }
+    runs
+}
+
 pub fn diff_footers(
     footer_a: &V4FooterIndex,
     archive_bytes_a: u64,

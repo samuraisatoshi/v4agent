@@ -1,5 +1,6 @@
 pub mod chunker;
 pub mod diff;
+pub mod edits;
 pub mod engine;
 pub mod error;
 pub mod fast;
@@ -13,6 +14,10 @@ pub mod streaming;
 pub use diff::{
     diff_archives, diff_footers, diff_indexed_archives, ArchiveDiffSummary, DiffOptions,
     RecordDiffEntry,
+};
+pub use edits::{
+    summarize_divergent_edits, write_paired_divergent_fasta, ArchiveEditSummary,
+    DivergentBlockEdit, EditSummaryOptions, VariantEvent,
 };
 pub use engine::{compress_stream, decompress_stream, CompressOptions, CompressionProfile};
 pub use error::StreamError;

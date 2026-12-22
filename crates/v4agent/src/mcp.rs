@@ -61,6 +61,17 @@ struct DiffArchivesArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SummarizeEditsArgs {
+    archive_a: String,
+    archive_b: String,
+    #[serde(default)]
+    strict_bytes: bool,
+    max_blocks: Option<usize>,
+    max_events_per_block: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct IssueSliceTicketArgs {
     archive_uri: String,
     #[serde(default)]
@@ -287,6 +298,39 @@ impl McpServer {
                             }
                         },
                         {
+                            "name": "summarize_divergent_edits",
+                            "description": "Decode only divergent frame runs and return bounded SNP/INS/DEL edit summaries",
+                            "inputSchema": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["archiveA", "archiveB"],
+                                "properties": {
+                                    "archiveA": {
+                                        "type": "string",
+                                        "description": "Local path, file:// URI, or http(s):// range URL of baseline archive A."
+                                    },
+                                    "archiveB": {
+                                        "type": "string",
+                                        "description": "Local path, file:// URI, or http(s):// range URL of target archive B."
+                                    },
+                                    "strictBytes": {
+                                        "type": "boolean",
+                                        "description": "If true, compare raw original_sha256 instead of sequence_sha256. Defaults to false."
+                                    },
+                                    "maxBlocks": {
+                                        "type": "integer",
+                                        "minimum": 1,
+                                        "description": "Maximum number of divergent blocks to analyze. Defaults to 64."
+                                    },
+                                    "maxEventsPerBlock": {
+                                        "type": "integer",
+                                        "minimum": 1,
+                                        "description": "Maximum variant events returned per divergent block. Defaults to 64."
+                                    }
+                                }
+                            }
+                        },
+                        {
                             "name": "issue_slice_ticket",
                             "description": "Issue deterministic Stage-1 ProtoJSON SliceManifest and SHA-256 SliceTicket",
                             "inputSchema": {
@@ -460,6 +504,23 @@ impl McpServer {
                     parsed.strict_bytes,
                     parsed.max_record_diffs,
                     parsed.max_frame_indices,
+                )?;
+                serde_json::to_string(&report)
+                    .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))
+            }
+            "summarize_divergent_edits" => {
+                let parsed: SummarizeEditsArgs = serde_json::from_value(args).map_err(|e| {
+                    AgentError::new(
+                        AgentErrorCode::ErrInvalidParams,
+                        format!("{e}; expected {{\"archiveA\": \"...\", \"archiveB\": \"...\"}}"),
+                    )
+                })?;
+                let report = self.control.summarize_divergent_edits(
+                    &parsed.archive_a,
+                    &parsed.archive_b,
+                    parsed.strict_bytes,
+                    parsed.max_blocks,
+                    parsed.max_events_per_block,
                 )?;
                 serde_json::to_string(&report)
                     .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))
