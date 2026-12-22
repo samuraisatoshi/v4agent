@@ -106,9 +106,21 @@ pub(crate) fn drive_slice_source<S: ByteRangeSource, F: FnMut(SliceChunk) -> boo
         return Ok(());
     }
 
-    let decoded = archive
-        .extract_records(&ticket.record_indices)
-        .map_err(|e| Status::internal(e.to_string()))?;
+    let decoded = if !ticket.target_frame_indices.is_empty() {
+        let frames = archive
+            .extract_frames(&ticket.target_frame_indices)
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let total: usize = frames.iter().map(Vec::len).sum();
+        let mut combined = Vec::with_capacity(total);
+        for f in frames {
+            combined.extend_from_slice(&f);
+        }
+        combined
+    } else {
+        archive
+            .extract_records(&ticket.record_indices)
+            .map_err(|e| Status::internal(e.to_string()))?
+    };
     if decoded.is_empty() {
         let empty = make_slice_chunk(
             ticket.ticket_id.clone(),

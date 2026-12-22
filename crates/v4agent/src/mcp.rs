@@ -67,6 +67,8 @@ struct IssueSliceTicketArgs {
     #[serde(default)]
     tag_filters: Vec<TagFilterArg>,
     #[serde(default)]
+    frame_indices: Vec<u32>,
+    #[serde(default)]
     max_records: u32,
     #[serde(default)]
     max_decoded_bytes: u64,
@@ -157,7 +159,7 @@ impl McpServer {
                         "name": "v4agent",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "Two-stage .v4z gateway: Stage-1 tools inspect only the footer index and never return raw DNA. Use exact camelCase keys: archiveUri (inspect, search_headers, issue_slice_ticket), archiveA and archiveB (ontological_diff, diff_archives), and tagFilters as [{\"key\":\"gene\",\"value\":\"TP53\"}]. Archive paths accept local paths, file:// URIs, or http(s):// range URLs."
+                    "instructions": "Two-stage .v4z gateway: Stage-1 tools inspect only the footer index and never return raw DNA. Use exact camelCase keys: archiveUri (inspect, search_headers, issue_slice_ticket), archiveA and archiveB (ontological_diff, diff_archives), tagFilters as [{\"key\":\"gene\",\"value\":\"TP53\"}], and frameIndices to ticket divergent frames from diff_archives. Archive paths accept local paths, file:// URIs, or http(s):// range URLs."
                 }
             }),
             "ping" => json!({
@@ -317,6 +319,11 @@ impl McpServer {
                                             }
                                         }
                                     },
+                                    "frameIndices": {
+                                        "type": "array",
+                                        "description": "Optional list of exact frame indices to extract, e.g. divergentFrameIndicesA from diff_archives.",
+                                        "items": { "type": "integer", "minimum": 0 }
+                                    },
                                     "maxRecords": {
                                         "type": "integer",
                                         "minimum": 1,
@@ -473,6 +480,7 @@ impl McpServer {
                     max_decoded_bytes: parsed.max_decoded_bytes,
                     preferred_format: parse_payload_format(parsed.preferred_format.as_deref())?,
                     include_ontology_diff: parsed.include_ontology_diff,
+                    frame_indices: parsed.frame_indices,
                 };
                 let manifest = self.control.issue_slice_ticket(&req, now_ms)?;
                 encode_manifest_protojson(&manifest)

@@ -71,6 +71,7 @@ struct IssueSliceTicketInput {
     archive_uri: String,
     accessions: Vec<String>,
     tag_filters: Vec<TagFilterInput>,
+    frame_indices: Vec<u32>,
     max_records: u32,
     max_decoded_bytes: u64,
     preferred_format: i32,
@@ -380,6 +381,7 @@ impl ConnectServer {
                         input.preferred_format
                     },
                     include_ontology_diff: input.include_ontology_diff,
+                    frame_indices: input.frame_indices,
                 };
                 match self.control.issue_slice_ticket(&req, current_unix_ms()) {
                     Ok(manifest) => match encode_manifest_protojson(&manifest) {

@@ -24,6 +24,7 @@ message QueryRequest {
   uint64 max_decoded_bytes = 5;
   SlicePayloadFormat preferred_format = 6;
   bool include_ontology_diff = 7;
+  repeated uint32 frame_indices = 8;
 }
 
 message ByteRange {
@@ -56,6 +57,7 @@ message SliceTicket {
   uint64 estimated_decoded_bytes = 9;
   uint64 issued_at_unix_ms = 10;
   uint64 expires_at_unix_ms = 11;
+  repeated uint32 target_frame_indices = 12;
 }
 
 message SliceManifest {

@@ -130,6 +130,7 @@ async fn run_benchmark(size_mb: usize, fast_only: bool) -> Result<(), Box<dyn st
         max_decoded_bytes: 0,
         preferred_format: SlicePayloadFormat::DecodedFasta as i32,
         include_ontology_diff: true,
+        frame_indices: Vec::new(),
     };
 
     let manifest = control.issue_slice_ticket(&req, current_unix_ms())?;

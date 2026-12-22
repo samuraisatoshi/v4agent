@@ -188,6 +188,7 @@ fn acp_handoff_ticket_determinism_and_typed_errors() {
         max_decoded_bytes: 0,
         preferred_format: SlicePayloadFormat::DecodedFasta as i32,
         include_ontology_diff: true,
+        frame_indices: Vec::new(),
     };
 
     let fixed_now = 1_700_000_000_000u64;
@@ -352,4 +353,126 @@ fn mcp_stdio_binary_subprocess_end_to_end() {
     let manifest: SliceManifest = serde_json::from_str(&manifest_txt).unwrap();
     let ticket = manifest.slice_ticket.expect("ticket issued via mcp-stdio");
     assert!(validate_ticket(&ticket, current_unix_ms()).is_ok());
+}
+
+#[test]
+fn frame_indices_ticket_closure_and_error_handling() {
+    let tmp = TempDirGuard::new("v4agent_frame_ticket");
+    let path_a = tmp.path.join("a.v4z");
+    let path_b = tmp.path.join("b.v4z");
+
+    let mut fasta_a = Vec::new();
+    let mut fasta_b = Vec::new();
+    for i in 0..16usize {
+        let hdr = format!(">CHR1_SEG_{:02}\n", i);
+        fasta_a.extend_from_slice(hdr.as_bytes());
+        fasta_b.extend_from_slice(hdr.as_bytes());
+        let mut seq = vec![b'A'; 1024];
+        for (j, b) in seq.iter_mut().enumerate() {
+            *b = b"ACGT"[(i * 7 + j * 3) % 4];
+        }
+        fasta_a.extend_from_slice(&seq);
+        if i == 5 {
+            seq[200] = if seq[200] == b'A' { b'G' } else { b'A' };
+        }
+        fasta_b.extend_from_slice(&seq);
+        fasta_a.push(b'\n');
+        fasta_b.push(b'\n');
+    }
+    let opts = CompressOptions {
+        fastq: false,
+        fast_mode: false,
+        profile: CompressionProfile::MaxCompression,
+        threads: 2,
+        frame_size_bytes: 2048,
+        keyframe_interval: 4,
+        cdc: true,
+    };
+    let mut arc_a = Vec::new();
+    let mut arc_b = Vec::new();
+    compress_stream(fasta_a.as_slice(), &mut arc_a, &opts).expect("compress a");
+    compress_stream(fasta_b.as_slice(), &mut arc_b, &opts).expect("compress b");
+    fs::write(&path_a, &arc_a).expect("write a");
+    fs::write(&path_b, &arc_b).expect("write b");
+
+    let server = McpServer::new(ControlPlane::new(ControlLimits::default()));
+    let diff_raw = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "diff_archives",
+                    "arguments": {
+                        "archiveA": path_a.to_string_lossy(),
+                        "archiveB": path_b.to_string_lossy()
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("diff");
+    let diff_text = serde_json::from_str::<Value>(&diff_raw).unwrap()["result"]["content"][0]
+        ["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let diff_json: Value = serde_json::from_str(&diff_text).unwrap();
+    let div_frames: Vec<u32> = diff_json["divergentFrameIndicesA"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    assert!(!div_frames.is_empty());
+
+    let ticket_raw = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "issue_slice_ticket",
+                    "arguments": {
+                        "archiveUri": path_a.to_string_lossy(),
+                        "frameIndices": div_frames
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("ticket");
+    let ticket_text = serde_json::from_str::<Value>(&ticket_raw).unwrap()["result"]["content"][0]
+        ["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let manifest: SliceManifest = serde_json::from_str(&ticket_text).unwrap();
+    let ticket = manifest.slice_ticket.expect("frame ticket");
+    assert_eq!(ticket.target_frame_indices, div_frames);
+    assert!(ticket.record_indices.is_empty());
+    assert!(!ticket.frame_ranges.is_empty());
+    assert!(validate_ticket(&ticket, current_unix_ms()).is_ok());
+
+    let bad_raw = server
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "issue_slice_ticket",
+                    "arguments": {
+                        "archiveUri": path_a.to_string_lossy(),
+                        "frameIndices": [999999]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("bad ticket");
+    let bad_val: Value = serde_json::from_str(&bad_raw).unwrap();
+    assert_eq!(bad_val["error"]["data"]["errorCode"], "ERR_INVALID_PARAMS");
 }

@@ -255,6 +255,12 @@ pub fn compute_ticket_digest(ticket: &SliceTicket) -> Vec<u8> {
     hasher.update(canonical.estimated_decoded_bytes.to_le_bytes());
     hasher.update(canonical.issued_at_unix_ms.to_le_bytes());
     hasher.update(canonical.expires_at_unix_ms.to_le_bytes());
+    if !canonical.target_frame_indices.is_empty() {
+        hasher.update(b"|frames|");
+        for &idx in &canonical.target_frame_indices {
+            hasher.update(idx.to_le_bytes());
+        }
+    }
     hasher.finalize().to_vec()
 }
 
@@ -596,7 +602,6 @@ impl ControlPlane {
         now_ms: u64,
     ) -> Result<SliceManifest, AgentError> {
         let footer = load_footer(&req.archive_uri)?;
-        let indices = Self::filter_record_indices(&footer, &req.accessions, &req.tag_filters);
 
         let rec_budget = if req.max_records == 0 {
             self.limits.max_records
@@ -610,66 +615,134 @@ impl ControlPlane {
         };
 
         let mut selected_indices = Vec::new();
+        let mut target_frame_indices = Vec::new();
         let mut hits = Vec::new();
         let mut estimated_decoded_bytes = 0u64;
         let mut truncated_by_budget = false;
         let mut required_frames: BTreeMap<u32, bool> = BTreeMap::new();
 
-        for rec_idx in indices {
-            let Ok(rpos) = footer
-                .records
-                .binary_search_by_key(&rec_idx, |r| r.record_index)
-            else {
-                continue;
-            };
-            let rec = &footer.records[rpos];
-            if selected_indices.len() >= rec_budget as usize
-                || estimated_decoded_bytes.saturating_add(rec.record_bytes) > byte_budget
-            {
-                if selected_indices.is_empty() {
-                    return Err(AgentError::new(
-                        AgentErrorCode::ErrBudgetExceeded,
-                        format!(
-                            "matched record {} ({} bytes) exceeds decoded budget {}",
-                            rec.record_index, rec.record_bytes, byte_budget
-                        ),
-                    ));
+        if !req.frame_indices.is_empty() {
+            let mut requested = req.frame_indices.clone();
+            requested.sort_unstable();
+            requested.dedup();
+            for f_idx in requested {
+                let fpos = footer
+                    .frames
+                    .binary_search_by_key(&f_idx, |f| f.frame_index)
+                    .map_err(|_| {
+                        AgentError::new(
+                            AgentErrorCode::ErrInvalidParams,
+                            format!("frame index not found: {f_idx}"),
+                        )
+                    })?;
+                let f = &footer.frames[fpos];
+                if estimated_decoded_bytes.saturating_add(f.original_bytes) > byte_budget {
+                    if target_frame_indices.is_empty() {
+                        return Err(AgentError::new(
+                            AgentErrorCode::ErrBudgetExceeded,
+                            format!(
+                                "frame {} ({} bytes) exceeds decoded budget {}",
+                                f.frame_index, f.original_bytes, byte_budget
+                            ),
+                        ));
+                    }
+                    truncated_by_budget = true;
+                    break;
                 }
-                truncated_by_budget = true;
-                break;
+                required_frames.entry(f.frame_index).or_insert(false);
+                if f.has_founder {
+                    required_frames.insert(f.founder_frame_index, true);
+                }
+                target_frame_indices.push(f.frame_index);
+                estimated_decoded_bytes = estimated_decoded_bytes.saturating_add(f.original_bytes);
             }
+            let selected_set: BTreeSet<u32> = target_frame_indices.iter().copied().collect();
+            for rec in &footer.records {
+                if hits.len() >= rec_budget as usize {
+                    break;
+                }
+                let start = rec.first_frame_index;
+                let end = start.saturating_add(rec.frame_span.max(1));
+                let overlaps = selected_set.range(start..end).next().is_some();
+                if overlaps {
+                    let frame_opt = footer
+                        .frames
+                        .binary_search_by_key(&rec.first_frame_index, |f| f.frame_index)
+                        .ok()
+                        .map(|p| &footer.frames[p]);
+                    hits.push(RecordHit {
+                        record_index: rec.record_index,
+                        accession: rec.accession.clone(),
+                        header: rec.header.clone(),
+                        base_count: rec.base_count,
+                        record_bytes: rec.record_bytes,
+                        frame_index: rec.first_frame_index,
+                        requires_founder: frame_opt.map(|f| f.has_founder).unwrap_or(false),
+                        founder_frame_index: frame_opt
+                            .map(|f| f.founder_frame_index)
+                            .unwrap_or(0),
+                    });
+                }
+            }
+        } else {
+            let indices = Self::filter_record_indices(&footer, &req.accessions, &req.tag_filters);
+            for rec_idx in indices {
+                let Ok(rpos) = footer
+                    .records
+                    .binary_search_by_key(&rec_idx, |r| r.record_index)
+                else {
+                    continue;
+                };
+                let rec = &footer.records[rpos];
+                if selected_indices.len() >= rec_budget as usize
+                    || estimated_decoded_bytes.saturating_add(rec.record_bytes) > byte_budget
+                {
+                    if selected_indices.is_empty() {
+                        return Err(AgentError::new(
+                            AgentErrorCode::ErrBudgetExceeded,
+                            format!(
+                                "matched record {} ({} bytes) exceeds decoded budget {}",
+                                rec.record_index, rec.record_bytes, byte_budget
+                            ),
+                        ));
+                    }
+                    truncated_by_budget = true;
+                    break;
+                }
 
-            let frame_opt = footer
-                .frames
-                .binary_search_by_key(&rec.first_frame_index, |f| f.frame_index)
-                .ok()
-                .map(|p| &footer.frames[p]);
-            let requires_founder = frame_opt.map(|f| f.has_founder).unwrap_or(false);
-            let founder_frame_index = frame_opt.map(|f| f.founder_frame_index).unwrap_or(0);
+                let frame_opt = footer
+                    .frames
+                    .binary_search_by_key(&rec.first_frame_index, |f| f.frame_index)
+                    .ok()
+                    .map(|p| &footer.frames[p]);
+                let requires_founder = frame_opt.map(|f| f.has_founder).unwrap_or(false);
+                let founder_frame_index = frame_opt.map(|f| f.founder_frame_index).unwrap_or(0);
 
-            for delta in 0..rec.frame_span.max(1) {
-                let f_idx = rec.first_frame_index + delta;
-                required_frames.entry(f_idx).or_insert(false);
-                if let Ok(fpos) = footer.frames.binary_search_by_key(&f_idx, |f| f.frame_index) {
-                    let f = &footer.frames[fpos];
-                    if f.has_founder {
-                        required_frames.insert(f.founder_frame_index, true);
+                for delta in 0..rec.frame_span.max(1) {
+                    let f_idx = rec.first_frame_index + delta;
+                    required_frames.entry(f_idx).or_insert(false);
+                    if let Ok(fpos) = footer.frames.binary_search_by_key(&f_idx, |f| f.frame_index)
+                    {
+                        let f = &footer.frames[fpos];
+                        if f.has_founder {
+                            required_frames.insert(f.founder_frame_index, true);
+                        }
                     }
                 }
-            }
 
-            selected_indices.push(rec.record_index);
-            estimated_decoded_bytes += rec.record_bytes;
-            hits.push(RecordHit {
-                record_index: rec.record_index,
-                accession: rec.accession.clone(),
-                header: rec.header.clone(),
-                base_count: rec.base_count,
-                record_bytes: rec.record_bytes,
-                frame_index: rec.first_frame_index,
-                requires_founder,
-                founder_frame_index,
-            });
+                selected_indices.push(rec.record_index);
+                estimated_decoded_bytes += rec.record_bytes;
+                hits.push(RecordHit {
+                    record_index: rec.record_index,
+                    accession: rec.accession.clone(),
+                    header: rec.header.clone(),
+                    base_count: rec.base_count,
+                    record_bytes: rec.record_bytes,
+                    frame_index: rec.first_frame_index,
+                    requires_founder,
+                    founder_frame_index,
+                });
+            }
         }
 
         let mut frame_ranges = Vec::with_capacity(required_frames.len());
@@ -709,6 +782,7 @@ impl ControlPlane {
             estimated_decoded_bytes,
             issued_at_unix_ms: now_ms,
             expires_at_unix_ms: now_ms.saturating_add(self.limits.ticket_ttl_ms),
+            target_frame_indices,
         };
         let digest = compute_ticket_digest(&ticket);
         ticket.ticket_id = format!("v4t-{}", &hex_encode(&digest)[..16]);
