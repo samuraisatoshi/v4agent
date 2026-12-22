@@ -8,7 +8,10 @@ use v4proto::agent::v1::{
 };
 use v4proto::container::v1::{FrameKind, OntologicalDeltaSummary, SequenceFormat, V4FooterIndex};
 use v4proto::{canonicalize_manifest, canonicalize_ticket, encode_manifest_protojson};
-use v4stream::{FileRangeSource, HttpRangeSource, IndexedArchive, StreamError};
+use v4stream::{
+    diff_archives, DiffOptions, FileRangeSource, HttpRangeSource, IndexedArchive,
+    RecordDiffEntry, StreamError,
+};
 
 use crate::error::{AgentError, AgentErrorCode};
 
@@ -82,6 +85,51 @@ pub struct OntologicalDiffReport {
     pub transition_ratio_b: f64,
     pub dictionary_entries_delta: i64,
     pub klein_orbit_deltas: KleinOrbitDeltas,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveDiffReport {
+    pub archive_a: String,
+    pub archive_b: String,
+    pub fingerprint_mode: String,
+    pub archive_bytes_a: u64,
+    pub archive_bytes_b: u64,
+    pub footer_io_bytes_a: u64,
+    pub footer_io_bytes_b: u64,
+    pub stage1_read_pct_a: f64,
+    pub stage1_read_pct_b: f64,
+    pub total_records_a: usize,
+    pub total_records_b: usize,
+    pub matched_records: usize,
+    pub identical_records: usize,
+    pub changed_records: usize,
+    pub only_in_a_records: usize,
+    pub only_in_b_records: usize,
+    pub total_frames_a: usize,
+    pub total_frames_b: usize,
+    pub identical_frames: usize,
+    pub exact_byte_identical_frames: usize,
+    pub sequence_identical_frames: usize,
+    pub divergent_frames_a: usize,
+    pub divergent_frames_b: usize,
+    pub founder_frames_needed_a: usize,
+    pub founder_frames_needed_b: usize,
+    pub stage2_frame_io_bytes_a: u64,
+    pub stage2_frame_io_bytes_b: u64,
+    pub stage2_total_io_bytes_a: u64,
+    pub stage2_total_io_bytes_b: u64,
+    pub stage2_read_pct_a: f64,
+    pub stage2_read_pct_b: f64,
+    pub bytes_skipped_pct_a: f64,
+    pub bytes_skipped_pct_b: f64,
+    pub divergent_frame_indices_truncated: bool,
+    pub divergent_frame_indices_a: Vec<u32>,
+    pub divergent_frame_indices_b: Vec<u32>,
+    pub stage2_required_frame_indices_a: Vec<u32>,
+    pub stage2_required_frame_indices_b: Vec<u32>,
+    pub truncated_record_diffs: bool,
+    pub record_diffs: Vec<RecordDiffEntry>,
 }
 
 pub fn current_unix_ms() -> u64 {
@@ -407,6 +455,134 @@ impl ControlPlane {
                 reverse_complement_delta: ob.reverse_complement_hits as i64
                     - oa.reverse_complement_hits as i64,
             },
+        };
+        let encoded = serde_json::to_string(&report)
+            .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))?;
+        self.enforce_response_limit(&encoded)?;
+        Ok(report)
+    }
+
+    pub fn diff_archives(
+        &self,
+        archive_a: &str,
+        archive_b: &str,
+        strict_bytes: bool,
+        max_record_diffs: Option<usize>,
+        max_frame_indices: Option<usize>,
+    ) -> Result<ArchiveDiffReport, AgentError> {
+        let resolved_a = resolve_archive_path(archive_a)?;
+        let resolved_b = resolve_archive_path(archive_b)?;
+        let diff_opts = DiffOptions {
+            strict_bytes,
+            max_record_diffs: Some(max_record_diffs.unwrap_or(256)),
+        };
+        let is_http_a = resolved_a.starts_with("http://") || resolved_a.starts_with("https://");
+        let is_http_b = resolved_b.starts_with("http://") || resolved_b.starts_with("https://");
+        let mut summary = match (is_http_a, is_http_b) {
+            (false, false) => {
+                let sa = FileRangeSource::open(&resolved_a)
+                    .map_err(|e| map_open_error(e, archive_a))?;
+                let sb = FileRangeSource::open(&resolved_b)
+                    .map_err(|e| map_open_error(e, archive_b))?;
+                diff_archives(sa, sb, &diff_opts)
+            }
+            (true, true) => {
+                let sa = HttpRangeSource::connect(&resolved_a)
+                    .map_err(|e| map_open_error(e, archive_a))?;
+                let sb = HttpRangeSource::connect(&resolved_b)
+                    .map_err(|e| map_open_error(e, archive_b))?;
+                diff_archives(sa, sb, &diff_opts)
+            }
+            (true, false) => {
+                let sa = HttpRangeSource::connect(&resolved_a)
+                    .map_err(|e| map_open_error(e, archive_a))?;
+                let sb = FileRangeSource::open(&resolved_b)
+                    .map_err(|e| map_open_error(e, archive_b))?;
+                diff_archives(sa, sb, &diff_opts)
+            }
+            (false, true) => {
+                let sa = FileRangeSource::open(&resolved_a)
+                    .map_err(|e| map_open_error(e, archive_a))?;
+                let sb = HttpRangeSource::connect(&resolved_b)
+                    .map_err(|e| map_open_error(e, archive_b))?;
+                diff_archives(sa, sb, &diff_opts)
+            }
+        }
+        .map_err(|e| AgentError::new(AgentErrorCode::ErrInvalidParams, e.to_string()))?;
+
+        let frame_cap = max_frame_indices.unwrap_or(256);
+        let mut indices_truncated = false;
+        if summary.divergent_frame_indices_a.len() > frame_cap {
+            summary.divergent_frame_indices_a.truncate(frame_cap);
+            indices_truncated = true;
+        }
+        if summary.divergent_frame_indices_b.len() > frame_cap {
+            summary.divergent_frame_indices_b.truncate(frame_cap);
+            indices_truncated = true;
+        }
+        if summary.stage2_required_frame_indices_a.len() > frame_cap {
+            summary.stage2_required_frame_indices_a.truncate(frame_cap);
+            indices_truncated = true;
+        }
+        if summary.stage2_required_frame_indices_b.len() > frame_cap {
+            summary.stage2_required_frame_indices_b.truncate(frame_cap);
+            indices_truncated = true;
+        }
+        let mut rem_frame_budget = frame_cap;
+        for rec in &mut summary.record_diffs {
+            if rec.divergent_frame_indices_a.len() > rem_frame_budget {
+                rec.divergent_frame_indices_a.truncate(rem_frame_budget);
+                indices_truncated = true;
+            }
+            rem_frame_budget = rem_frame_budget.saturating_sub(rec.divergent_frame_indices_a.len());
+            if rec.divergent_frame_indices_b.len() > rem_frame_budget {
+                rec.divergent_frame_indices_b.truncate(rem_frame_budget);
+                indices_truncated = true;
+            }
+            rem_frame_budget = rem_frame_budget.saturating_sub(rec.divergent_frame_indices_b.len());
+        }
+
+        let report = ArchiveDiffReport {
+            archive_a: archive_a.to_string(),
+            archive_b: archive_b.to_string(),
+            fingerprint_mode: summary.fingerprint_mode,
+            archive_bytes_a: summary.archive_bytes_a,
+            archive_bytes_b: summary.archive_bytes_b,
+            footer_io_bytes_a: summary.footer_io_bytes_a,
+            footer_io_bytes_b: summary.footer_io_bytes_b,
+            stage1_read_pct_a: summary.stage1_read_pct_a,
+            stage1_read_pct_b: summary.stage1_read_pct_b,
+            total_records_a: summary.total_records_a,
+            total_records_b: summary.total_records_b,
+            matched_records: summary.matched_records,
+            identical_records: summary.identical_records,
+            changed_records: summary.changed_records,
+            only_in_a_records: summary.only_in_a_records,
+            only_in_b_records: summary.only_in_b_records,
+            total_frames_a: summary.total_frames_a,
+            total_frames_b: summary.total_frames_b,
+            identical_frames: summary.identical_frames,
+            exact_byte_identical_frames: summary.exact_byte_identical_frames,
+            sequence_identical_frames: summary.sequence_identical_frames,
+            divergent_frames_a: summary.divergent_frames_a,
+            divergent_frames_b: summary.divergent_frames_b,
+            founder_frames_needed_a: summary.founder_frames_needed_a,
+            founder_frames_needed_b: summary.founder_frames_needed_b,
+            stage2_frame_io_bytes_a: summary.stage2_frame_io_bytes_a,
+            stage2_frame_io_bytes_b: summary.stage2_frame_io_bytes_b,
+            stage2_total_io_bytes_a: summary.stage2_total_io_bytes_a,
+            stage2_total_io_bytes_b: summary.stage2_total_io_bytes_b,
+            stage2_read_pct_a: summary.stage2_read_pct_a,
+            stage2_read_pct_b: summary.stage2_read_pct_b,
+            bytes_skipped_pct_a: summary.bytes_skipped_pct_a,
+            bytes_skipped_pct_b: summary.bytes_skipped_pct_b,
+            divergent_frame_indices_truncated: indices_truncated,
+            divergent_frame_indices_a: summary.divergent_frame_indices_a,
+            divergent_frame_indices_b: summary.divergent_frame_indices_b,
+            stage2_required_frame_indices_a: summary.stage2_required_frame_indices_a,
+            stage2_required_frame_indices_b: summary.stage2_required_frame_indices_b,
+            truncated_record_diffs: summary.truncated_record_diffs,
+            record_diffs: summary.record_diffs,
         };
         let encoded = serde_json::to_string(&report)
             .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))?;

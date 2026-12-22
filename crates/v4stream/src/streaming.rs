@@ -10,7 +10,7 @@ use v4proto::{
     validate_one_hop_keyframes, FooterError, FooterTrailer, FOOTER_MAGIC, FOOTER_TRAILER_BYTES,
 };
 
-use crate::chunker::{line_content, parse_header_metadata, RecordMeta};
+use crate::chunker::{compute_sequence_sha256, line_content, parse_header_metadata, CdcState, RecordMeta};
 use crate::engine::{aggregate_ontology, ontology_from_frame, CompressOptions, CompressionProfile};
 use crate::error::StreamError;
 use crate::fast::{
@@ -36,6 +36,8 @@ pub struct StreamEncoder {
     cur_records: Vec<RecordMeta>,
     cur_bases: u64,
     cur_fasta_continuation: bool,
+    pending_continuation: bool,
+    cdc_state: CdcState,
     cur_first_record_index: u32,
     cur_record_count: u32,
     active_fasta_record_pos: Option<usize>,
@@ -57,6 +59,7 @@ impl StreamEncoder {
                 "frame_size_bytes must be greater than zero".to_string(),
             ));
         }
+        let cdc_state = CdcState::new(opts.frame_size_bytes);
         Ok(Self {
             opts,
             hasher: Sha256::new(),
@@ -67,6 +70,8 @@ impl StreamEncoder {
             cur_records: Vec::new(),
             cur_bases: 0,
             cur_fasta_continuation: false,
+            pending_continuation: false,
+            cdc_state,
             cur_first_record_index: 0,
             cur_record_count: 0,
             active_fasta_record_pos: None,
@@ -111,6 +116,8 @@ impl StreamEncoder {
         let idx = self.frame_entries.len() as u32;
         let orig_len = chunk_bytes.len() as u64;
         let crc = v4proto::crc32(&chunk_bytes);
+        let original_sha256 = Sha256::digest(&chunk_bytes).to_vec();
+        let sequence_sha256 = compute_sequence_sha256(&chunk_bytes, self.opts.fastq);
 
         let sys_profile = match self.opts.profile {
             CompressionProfile::MaxCompression => v4zip_sys::CompressionProfile::MaxCompression,
@@ -225,6 +232,8 @@ impl StreamEncoder {
             first_record_index: chunk_first_rec,
             record_count: chunk_rec_count,
             ontology: Some(onto),
+            original_sha256,
+            sequence_sha256,
         });
 
         for rec in chunk_records {
@@ -257,10 +266,21 @@ impl StreamEncoder {
         if !self.opts.fastq {
             if line.first() == Some(&b'>') {
                 self.active_fasta_record_pos = None;
-                if !self.cur_bytes.is_empty()
-                    && self.cur_bytes.len() + line.len() > self.opts.frame_size_bytes
-                {
+                self.pending_continuation = false;
+                let should_flush = if self.opts.cdc {
+                    !self.cur_bytes.is_empty()
+                        && (self.cur_fasta_continuation
+                            || self.cur_bytes.len() >= self.cdc_state.min_bytes()
+                            || self.cur_bytes.len() + line.len() > self.opts.frame_size_bytes)
+                } else {
+                    !self.cur_bytes.is_empty()
+                        && self.cur_bytes.len() + line.len() > self.opts.frame_size_bytes
+                };
+                if should_flush {
                     self.emit_chunk()?;
+                }
+                if self.opts.cdc {
+                    self.cdc_state.reset();
                 }
                 if self.cur_bytes.is_empty() {
                     self.cur_fasta_continuation = false;
@@ -299,22 +319,69 @@ impl StreamEncoder {
                         "FASTA stream must begin with '>' header".to_string(),
                     ));
                 };
-                if !self.cur_bytes.is_empty()
-                    && self.cur_bases > 0
-                    && self.cur_bytes.len() + line.len() > self.opts.frame_size_bytes
-                {
-                    self.emit_chunk()?;
-                    self.cur_fasta_continuation = true;
-                    self.cur_first_record_index = self.record_entries[pos].record_index;
-                    self.record_entries[pos].frame_span =
-                        self.record_entries[pos].frame_span.saturating_add(1);
+                if !self.opts.cdc {
+                    if !self.cur_bytes.is_empty()
+                        && self.cur_bases > 0
+                        && self.cur_bytes.len() + line.len() > self.opts.frame_size_bytes
+                    {
+                        self.emit_chunk()?;
+                        self.cur_fasta_continuation = true;
+                        self.cur_first_record_index = self.record_entries[pos].record_index;
+                        self.record_entries[pos].frame_span =
+                            self.record_entries[pos].frame_span.saturating_add(1);
+                    }
+                    let seq_bases = line_content(line).len() as u64;
+                    let line_len = line.len() as u64;
+                    self.cur_bytes.extend_from_slice(line);
+                    self.cur_bases += seq_bases;
+                    self.record_entries[pos].record_bytes += line_len;
+                    self.record_entries[pos].base_count += seq_bases;
+                } else {
+                    let mut seg_start = 0usize;
+                    while seg_start < line.len() {
+                        let rem = &line[seg_start..];
+                        let rem_content = line_content(rem);
+                        if self.cur_bytes.is_empty() && self.pending_continuation {
+                            self.cur_fasta_continuation = true;
+                            self.cur_first_record_index = self.record_entries[pos].record_index;
+                            self.record_entries[pos].frame_span =
+                                self.record_entries[pos].frame_span.saturating_add(1);
+                            self.pending_continuation = false;
+                        }
+                        if rem_content.is_empty() {
+                            self.cur_bytes.extend_from_slice(rem);
+                            self.record_entries[pos].record_bytes += rem.len() as u64;
+                            break;
+                        }
+                        match self.cdc_state.find_cut(rem_content, self.cur_bases) {
+                            None => {
+                                let seq_bases = rem_content.len() as u64;
+                                self.cur_bytes.extend_from_slice(rem);
+                                self.cur_bases += seq_bases;
+                                self.record_entries[pos].record_bytes += rem.len() as u64;
+                                self.record_entries[pos].base_count += seq_bases;
+                                break;
+                            }
+                            Some(cut_len) => {
+                                let take = if cut_len == rem_content.len() {
+                                    rem.len()
+                                } else {
+                                    cut_len
+                                };
+                                let seg = &rem[..take];
+                                let seg_bases = cut_len as u64;
+                                self.cur_bytes.extend_from_slice(seg);
+                                self.cur_bases += seg_bases;
+                                self.record_entries[pos].record_bytes += seg.len() as u64;
+                                self.record_entries[pos].base_count += seg_bases;
+                                self.emit_chunk()?;
+                                self.pending_continuation = true;
+                                self.cdc_state.reset();
+                                seg_start += take;
+                            }
+                        }
+                    }
                 }
-                let seq_bases = line_content(line).len() as u64;
-                let line_len = line.len() as u64;
-                self.cur_bytes.extend_from_slice(line);
-                self.cur_bases += seq_bases;
-                self.record_entries[pos].record_bytes += line_len;
-                self.record_entries[pos].base_count += seq_bases;
             }
             return Ok(());
         }
@@ -337,23 +404,31 @@ impl StreamEncoder {
             }
             3 => {
                 let q_line = line;
-                let seq_len = line_content(&self.fastq_lines[1]).len();
+                let h_line = self.fastq_lines[0].clone();
+                let s_line = self.fastq_lines[1].clone();
+                let p_line = self.fastq_lines[2].clone();
+                self.fastq_lines.clear();
+
+                let seq_content = line_content(&s_line);
+                let seq_len = seq_content.len();
                 let qual_len = line_content(q_line).len();
                 if seq_len != qual_len {
                     return Err(StreamError::Format(
                         "FASTQ sequence and quality lengths differ".to_string(),
                     ));
                 }
-                let h_line = self.fastq_lines[0].clone();
-                let s_line = self.fastq_lines[1].clone();
-                let p_line = self.fastq_lines[2].clone();
-                self.fastq_lines.clear();
 
                 let rec_len = h_line.len() + s_line.len() + p_line.len() + q_line.len();
-                if !self.cur_bytes.is_empty()
-                    && self.cur_bytes.len() + rec_len > self.opts.frame_size_bytes
-                {
+                let max_limit = if self.opts.cdc {
+                    self.cdc_state.max_bytes()
+                } else {
+                    self.opts.frame_size_bytes
+                };
+                if !self.cur_bytes.is_empty() && self.cur_bytes.len() + rec_len > max_limit {
                     self.emit_chunk()?;
+                    if self.opts.cdc {
+                        self.cdc_state.reset();
+                    }
                 }
                 if self.cur_bytes.is_empty() {
                     self.cur_fasta_continuation = false;
@@ -380,6 +455,15 @@ impl StreamEncoder {
                 self.cur_bases += bases;
                 self.cur_record_count += 1;
                 self.next_record_index += 1;
+                if self.opts.cdc
+                    && self
+                        .cdc_state
+                        .find_cut(seq_content, self.cur_bases.saturating_sub(bases))
+                        .is_some()
+                {
+                    self.emit_chunk()?;
+                    self.cdc_state.reset();
+                }
             }
             _ => unreachable!(),
         }

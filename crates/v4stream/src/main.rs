@@ -6,8 +6,8 @@ use v4proto::read_footer_from_archive;
 use v4stream::chunker::TransparentReader;
 use v4stream::{
     compress_paired_fastq, compress_stream, decompress_paired_fastq, decompress_stream,
-    ByteRangeSource, CompressOptions, CompressionProfile, FileRangeSource, HttpRangeSource,
-    IndexedArchive, StreamDecoder, StreamEncoder, StreamError,
+    diff_indexed_archives, ByteRangeSource, CompressOptions, CompressionProfile, DiffOptions,
+    FileRangeSource, HttpRangeSource, IndexedArchive, StreamDecoder, StreamEncoder, StreamError,
 };
 
 fn parse_size_arg(raw: &str) -> Result<usize, StreamError> {
@@ -47,7 +47,7 @@ fn run_cli() -> Result<(), StreamError> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         println!(
-            "v4stream {} - commands: compress | decompress | inspect | query | slice | compress-paired | decompress-paired",
+            "v4stream {} - commands: compress | decompress | inspect | query | slice | diff | compress-paired | decompress-paired",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
@@ -64,6 +64,12 @@ fn run_cli() -> Result<(), StreamError> {
     let mut opts = CompressOptions::default();
     let mut max_output = usize::MAX;
     let mut streaming_mode = false;
+    let mut archive_a_path = String::new();
+    let mut archive_b_path = String::new();
+    let mut strict_bytes = false;
+    let mut json_output = false;
+    let mut extract_div_a: Option<String> = None;
+    let mut extract_div_b: Option<String> = None;
 
     let mut i = 2usize;
     while i < args.len() {
@@ -140,6 +146,51 @@ fn run_cli() -> Result<(), StreamError> {
             }
             "--fastq" => opts.fastq = true,
             "--fast" => opts.fast_mode = true,
+            "--cdc" => opts.cdc = true,
+            "-a" | "--archive-a" => {
+                i += 1;
+                archive_a_path = args
+                    .get(i)
+                    .ok_or_else(|| {
+                        StreamError::InvalidArgument("missing --archive-a value".to_string())
+                    })?
+                    .clone();
+            }
+            "-b" | "--archive-b" => {
+                i += 1;
+                archive_b_path = args
+                    .get(i)
+                    .ok_or_else(|| {
+                        StreamError::InvalidArgument("missing --archive-b value".to_string())
+                    })?
+                    .clone();
+            }
+            "--strict-bytes" => strict_bytes = true,
+            "--json" => json_output = true,
+            "--extract-divergent-a" => {
+                i += 1;
+                extract_div_a = Some(
+                    args.get(i)
+                        .ok_or_else(|| {
+                            StreamError::InvalidArgument(
+                                "missing --extract-divergent-a value".to_string(),
+                            )
+                        })?
+                        .clone(),
+                );
+            }
+            "--extract-divergent-b" => {
+                i += 1;
+                extract_div_b = Some(
+                    args.get(i)
+                        .ok_or_else(|| {
+                            StreamError::InvalidArgument(
+                                "missing --extract-divergent-b value".to_string(),
+                            )
+                        })?
+                        .clone(),
+                );
+            }
             "--profile" => {
                 i += 1;
                 let v = args.get(i).ok_or_else(|| {
@@ -288,6 +339,132 @@ fn run_cli() -> Result<(), StreamError> {
             }
             Ok(())
         }
+        "diff" => {
+            if archive_a_path.is_empty() || archive_b_path.is_empty() {
+                return Err(StreamError::InvalidArgument(
+                    "diff requires -a <archive_a> and -b <archive_b>".to_string(),
+                ));
+            }
+            let diff_opts = DiffOptions {
+                strict_bytes,
+                max_record_diffs: None,
+            };
+            let is_http_a =
+                archive_a_path.starts_with("http://") || archive_a_path.starts_with("https://");
+            let is_http_b =
+                archive_b_path.starts_with("http://") || archive_b_path.starts_with("https://");
+            let summary = match (is_http_a, is_http_b) {
+                (false, false) => {
+                    let aa = IndexedArchive::open(FileRangeSource::open(&archive_a_path)?)?;
+                    let ab = IndexedArchive::open(FileRangeSource::open(&archive_b_path)?)?;
+                    let s = diff_indexed_archives(&aa, &ab, &diff_opts)?;
+                    extract_divergent_if_requested(
+                        &aa,
+                        &s.divergent_frame_indices_a,
+                        extract_div_a.as_deref(),
+                    )?;
+                    extract_divergent_if_requested(
+                        &ab,
+                        &s.divergent_frame_indices_b,
+                        extract_div_b.as_deref(),
+                    )?;
+                    s
+                }
+                (true, true) => {
+                    let aa = IndexedArchive::open(HttpRangeSource::connect(&archive_a_path)?)?;
+                    let ab = IndexedArchive::open(HttpRangeSource::connect(&archive_b_path)?)?;
+                    let s = diff_indexed_archives(&aa, &ab, &diff_opts)?;
+                    extract_divergent_if_requested(
+                        &aa,
+                        &s.divergent_frame_indices_a,
+                        extract_div_a.as_deref(),
+                    )?;
+                    extract_divergent_if_requested(
+                        &ab,
+                        &s.divergent_frame_indices_b,
+                        extract_div_b.as_deref(),
+                    )?;
+                    s
+                }
+                (true, false) => {
+                    let aa = IndexedArchive::open(HttpRangeSource::connect(&archive_a_path)?)?;
+                    let ab = IndexedArchive::open(FileRangeSource::open(&archive_b_path)?)?;
+                    let s = diff_indexed_archives(&aa, &ab, &diff_opts)?;
+                    extract_divergent_if_requested(
+                        &aa,
+                        &s.divergent_frame_indices_a,
+                        extract_div_a.as_deref(),
+                    )?;
+                    extract_divergent_if_requested(
+                        &ab,
+                        &s.divergent_frame_indices_b,
+                        extract_div_b.as_deref(),
+                    )?;
+                    s
+                }
+                (false, true) => {
+                    let aa = IndexedArchive::open(FileRangeSource::open(&archive_a_path)?)?;
+                    let ab = IndexedArchive::open(HttpRangeSource::connect(&archive_b_path)?)?;
+                    let s = diff_indexed_archives(&aa, &ab, &diff_opts)?;
+                    extract_divergent_if_requested(
+                        &aa,
+                        &s.divergent_frame_indices_a,
+                        extract_div_a.as_deref(),
+                    )?;
+                    extract_divergent_if_requested(
+                        &ab,
+                        &s.divergent_frame_indices_b,
+                        extract_div_b.as_deref(),
+                    )?;
+                    s
+                }
+            };
+            if json_output {
+                let json = serde_json::to_string_pretty(&summary)
+                    .map_err(|e| StreamError::Format(e.to_string()))?;
+                println!("{json}");
+            } else {
+                println!(
+                    "fingerprint={} records={}/{} matched={} identical={} changed={} only_a={} only_b={}",
+                    summary.fingerprint_mode,
+                    summary.total_records_a,
+                    summary.total_records_b,
+                    summary.matched_records,
+                    summary.identical_records,
+                    summary.changed_records,
+                    summary.only_in_a_records,
+                    summary.only_in_b_records
+                );
+                println!(
+                    "frames={}/{} identical={} exact_byte_identical={} divergent={}/{} extra_founders={}/{}",
+                    summary.total_frames_a,
+                    summary.total_frames_b,
+                    summary.identical_frames,
+                    summary.exact_byte_identical_frames,
+                    summary.divergent_frames_a,
+                    summary.divergent_frames_b,
+                    summary.founder_frames_needed_a,
+                    summary.founder_frames_needed_b
+                );
+                println!(
+                    "stage1_footer_io={}B ({:.4}%) / {}B ({:.4}%)",
+                    summary.footer_io_bytes_a,
+                    summary.stage1_read_pct_a,
+                    summary.footer_io_bytes_b,
+                    summary.stage1_read_pct_b
+                );
+                println!(
+                    "stage2_total_io={}B ({:.2}% read, {:.2}% skipped) / {}B ({:.2}% read, {:.2}% skipped)",
+                    summary.stage2_total_io_bytes_a,
+                    summary.stage2_read_pct_a,
+                    summary.bytes_skipped_pct_a,
+                    summary.stage2_total_io_bytes_b,
+                    summary.stage2_read_pct_b,
+                    summary.bytes_skipped_pct_b
+                );
+            }
+            Ok(())
+        }
         "compress-paired" => {
             let r1 = fs::read(&r1_path)?;
             let r2 = fs::read(&r2_path)?;
@@ -360,6 +537,22 @@ fn execute_query_or_slice<S: ByteRangeSource, W: Write>(
         let json = serde_json::to_string_pretty(&matched)
             .map_err(|e| StreamError::Format(e.to_string()))?;
         writeln!(writer, "{json}")?;
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+fn extract_divergent_if_requested<S: ByteRangeSource>(
+    archive: &IndexedArchive<S>,
+    frame_indices: &[u32],
+    out_path: Option<&str>,
+) -> Result<(), StreamError> {
+    let Some(path) = out_path else {
+        return Ok(());
+    };
+    let mut writer = open_output(path)?;
+    for payload in archive.extract_frames(frame_indices)? {
+        writer.write_all(&payload)?;
     }
     writer.flush()?;
     Ok(())

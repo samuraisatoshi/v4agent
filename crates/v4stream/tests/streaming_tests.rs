@@ -70,6 +70,7 @@ fn stdin_gzip_and_stdout_roundtrip() {
         threads: 2,
         frame_size_bytes: 8 * 1024,
         keyframe_interval: 1,
+        cdc: false,
     };
     let footer = compress_stream(gz_bytes.as_slice(), &mut archive, &opts).expect("compress gz");
     assert_eq!(footer.archive_sha256, sha256_bytes(&fasta));
@@ -94,6 +95,7 @@ fn stdin_gzip_and_stdout_roundtrip() {
         threads: 2,
         frame_size_bytes: 8 * 1024,
         keyframe_interval: 1,
+        cdc: false,
     };
     let fq_footer =
         compress_stream(gz_q_bytes.as_slice(), &mut fq_archive, &fq_opts).expect("compress fastq");
@@ -118,6 +120,7 @@ fn multithread_rayon_parallel_roundtrip() {
             threads,
             frame_size_bytes: 12 * 1024,
             keyframe_interval: 4,
+            cdc: false,
         };
         let footer = compress_stream(fasta.as_slice(), &mut archive, &opts).expect("compress");
         assert!(footer.frames.len() >= 5);
@@ -141,6 +144,7 @@ fn one_hop_keyframe_bounded_decode() {
         threads: 2,
         frame_size_bytes: 8 * 1024,
         keyframe_interval: 4,
+        cdc: false,
     };
     let footer = compress_stream(fasta.as_slice(), &mut archive, &opts).expect("compress 1-hop");
     assert!(footer.frames.len() >= 10);
@@ -200,6 +204,7 @@ fn fast_mode_throughput_and_sha256_lossless() {
         threads: 4,
         frame_size_bytes: 512 * 1024,
         keyframe_interval: 1,
+        cdc: false,
     };
     let footer = compress_stream(data.as_slice(), &mut archive, &opts).expect("fast compress");
     assert_eq!(footer.archive_sha256, expected_sha);
@@ -324,6 +329,7 @@ fn multi_frame_chromosome_continuation_and_block_extract() {
         threads: 2,
         frame_size_bytes: 4096,
         keyframe_interval: 4,
+        cdc: false,
     };
 
     let mut archive_batch = Vec::new();
@@ -495,6 +501,7 @@ fn compression_profile_default_and_cli_selection() {
             threads: 2,
             frame_size_bytes: 36,
             keyframe_interval: 4,
+            cdc: false,
         },
     )
     .expect("stream opt mixed fasta");
@@ -512,6 +519,7 @@ fn compression_profile_default_and_cli_selection() {
         threads: 2,
         frame_size_bytes: 2048,
         keyframe_interval: 4,
+        cdc: false,
     })
     .expect("fq stream opt enc");
     let mut fq_arch = Vec::new();

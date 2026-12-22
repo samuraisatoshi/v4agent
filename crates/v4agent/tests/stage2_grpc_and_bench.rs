@@ -73,6 +73,7 @@ async fn stage2_grpc_binary_streaming_and_ticket_security() {
         threads: 4,
         frame_size_bytes: 128 * 1024,
         keyframe_interval: 4,
+        cdc: false,
     };
     compress_stream(full_fasta.as_slice(), &mut archive_bytes, &opts).expect("compress");
     fs::write(&archive_path, &archive_bytes).expect("write archive");
@@ -229,6 +230,7 @@ async fn connectrpc_stage1_and_binary_stage2_stream() {
         threads: 2,
         frame_size_bytes: 16 * 1024,
         keyframe_interval: 4,
+        cdc: false,
     };
     compress_stream(full_fasta.as_slice(), &mut archive_bytes, &opts).expect("compress");
     fs::write(&archive_path, &archive_bytes).expect("write");
@@ -395,6 +397,7 @@ async fn unified_http_gateway_health_mcp_acp_and_stage2_stream() {
         threads: 2,
         frame_size_bytes: 8 * 1024,
         keyframe_interval: 4,
+        cdc: false,
     };
     compress_stream(full_fasta.as_slice(), &mut archive_bytes, &opts).expect("compress");
     fs::write(&archive_path, &archive_bytes).expect("write");

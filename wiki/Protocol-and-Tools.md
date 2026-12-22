@@ -6,13 +6,16 @@ This page documents the exact Stage-1 control plane contracts, Stage-2 binary st
 
 ## 1. Stage-1 MCP Tools (`v4agent mcp-stdio` and `POST /mcp`)
 
-`v4agent` speaks JSON-RPC `2.0` with MCP protocol version `2024-11-05`. It exposes four tools that read only archive footers and ontological summaries.
+`v4agent` speaks JSON-RPC `2.0` with MCP protocol version `2024-11-05`. The `initialize` response includes concise `instructions` describing the two-stage footer protocol and exact camelCase keys. Every tool defines `additionalProperties: false`, property descriptions, strict `tagFilters` item objects (`{"key","value"}`), `preferredFormat` enum values, and actionable `ErrInvalidParams` examples.
+
+It exposes five tools that read only archive footers and ontological summaries.
 
 | Tool | Purpose | Required Fields | Optional Fields |
 | :--- | :--- | :--- | :--- |
 | `inspect` | Return footer metadata, record count, compression profile, and `V4` ontology summary. | `archiveUri` | — |
 | `search_headers` | Filter accessions and bracketed header tags without decoding DNA. | `archiveUri` | `accessions`, `tagFilters`, `limit` |
 | `ontological_diff` | Compare Kimura `V4` ontological summaries between two `.v4z` archives. | `archiveA`, `archiveB` | — |
+| `diff_archives` | Compare two `.v4z` assemblies by footer frame fingerprints without reading DNA frames. | `archiveA`, `archiveB` | `strictBytes`, `maxRecordDiffs`, `maxFrameIndices` |
 | `issue_slice_ticket` | Emit a deterministic `ProtoJSON` `SliceManifest` and signed `SliceTicket`. | `archiveUri` | `accessions`, `tagFilters`, `maxRecords`, `maxDecodedBytes`, `preferredFormat`, `includeOntologyDiff` |
 
 ### Example `tools/call` Payloads
@@ -57,6 +60,10 @@ Issue a Stage-2 slice ticket:
 
 Accepted `preferredFormat` values are `UNSPECIFIED`, `COMPRESSED_V4Z_FRAMES`, `DECODED_FASTA`, and `DECODED_FASTQ`.
 
+### Live MCP Agent Simulation Evidence
+
+We tested `gemini-4-carbon-medium` (`agy` CLI headless) against `v4agent mcp-stdio` on a 24-chromosome pair (`233.9 MB` raw FASTA, deleted before agent execution). All six MCP calls returned `22,129 B` total (`0` raw DNA hits, `18/18` exact parity). After adding complete `inputSchema` helpers and `initialize.instructions`, tool errors dropped from `7` to `0`, LLM turns dropped from `7` to `4`, wall-clock time dropped from `126.17 s` to `90.84 s`, and non-cached tokens dropped from `68,109` to `47,821`. See `docs/benchmark-hg002-assembly-diff.md` for full tables.
+
 ---
 
 ## 2. Unified HTTP / ConnectRPC Routes (`v4agent serve`)
@@ -71,6 +78,7 @@ Running `v4agent serve --bind 127.0.0.1:8080` serves health checks, MCP, ACP, Co
 | `POST` | `/v4proto.agent.v1.ControlPlane/Inspect` | Footer inspection returning JSON report. |
 | `POST` | `/v4proto.agent.v1.ControlPlane/SearchHeaders` | Header index query returning matching records. |
 | `POST` | `/v4proto.agent.v1.ControlPlane/OntologicalDiff` | Cross-archive `V4` ontology comparison. |
+| `POST` | `/v4proto.agent.v1.ControlPlane/DiffArchives` | Footer-only assembly diff returning skip and Stage-2 I/O metrics. |
 | `POST` | `/v4proto.agent.v1.ControlPlane/IssueSliceTicket` | Returns deterministic `ProtoJSON` `SliceManifest` and ticket. |
 | `POST` | `/v4proto.agent.v1.V4AgentDataPlane/StreamSlice` | Validates ticket and streams verified binary chunks. |
 
@@ -93,5 +101,5 @@ Every `SliceTicket` prevents accidental corruption and unauthorized unbounded ex
 
 `v4stream`, `v4stream-ffi`, `v4proto`, and `v4zip-sys` have zero dependency on `v4agent`, `tokio`, `tonic`, or LLM libraries.
 
-- **CLI (`v4stream`):** Supports `compress`, `decompress`, `inspect`, `query`, `slice`, `compress-paired`, and `decompress-paired`.
+- **CLI (`v4stream`):** Supports `compress` (with opt-in `--cdc` content-defined chunking), `decompress`, `inspect`, `query`, `slice`, `diff`, `compress-paired`, and `decompress-paired`.
 - **C99 ABI (`libv4stream` + `crates/v4stream-ffi/include/v4stream.h`):** Exports push/pull streaming compression, profile selection (`V4STREAM_PROFILE_MAX_COMPRESSION`, `V4STREAM_PROFILE_STREAM_OPTIMIZED`), and direct frame reads (`v4stream_frame_read`) for C, Python (`ctypes`/`cffi`), R, or Go callers.

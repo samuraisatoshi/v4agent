@@ -57,6 +57,7 @@ fn write_sample_archive(path: &PathBuf, records: usize, salt: &str) {
         threads: 2,
         frame_size_bytes: 1024,
         keyframe_interval: 3,
+        cdc: false,
     };
     compress_stream(fasta.as_slice(), &mut archive, &opts).expect("compress sample");
     fs::write(path, &archive).expect("write sample archive");
@@ -92,7 +93,7 @@ fn mcp_stage1_tools_and_zero_raw_dna() {
     )
     .expect("json");
     let tools = list_resp["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
 
     let inspect_raw = server
         .handle_line(
