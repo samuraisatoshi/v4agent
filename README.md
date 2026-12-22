@@ -16,6 +16,14 @@ Watch the real two-stage workflow capture (`v4stream compress` -> `v4agent mcp-s
   <img src="docs/assets/v4agent-demo.gif" alt="v4agent and v4stream end-to-end demo" width="100%">
 </p>
 
+### CDC Framing and Footer-Only Assembly Diff (`v0.1.1`)
+
+Watch the `32 s` walkthrough showing `--cdc`, line-wrap-invariant `sequence_sha256`, `v4stream diff`, and live MCP `diff_archives` verification. Open the full `1280×720` video at [docs/assets/v4agent-cdc-diff-v0.1.1.mp4](docs/assets/v4agent-cdc-diff-v0.1.1.mp4).
+
+<p align="center">
+  <img src="docs/assets/v4agent-cdc-diff-v0.1.1.gif" alt="v4agent and v4stream v0.1.1 CDC and footer diff demo" width="100%">
+</p>
+
 ---
 
 ## Strict Acyclic Architecture
