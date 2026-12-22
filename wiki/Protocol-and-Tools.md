@@ -6,7 +6,9 @@ This page documents the exact Stage-1 control plane contracts, Stage-2 binary st
 
 ## 1. Stage-1 MCP Tools (`v4agent mcp-stdio` and `POST /mcp`)
 
-`v4agent` speaks JSON-RPC `2.0` with MCP protocol version `2024-11-05`. It exposes five tools that read only archive footers and ontological summaries.
+`v4agent` speaks JSON-RPC `2.0` with MCP protocol version `2024-11-05`. The `initialize` response includes concise `instructions` describing the two-stage footer protocol and exact camelCase keys. Every tool defines `additionalProperties: false`, property descriptions, strict `tagFilters` item objects (`{"key","value"}`), `preferredFormat` enum values, and actionable `ErrInvalidParams` examples.
+
+It exposes five tools that read only archive footers and ontological summaries.
 
 | Tool | Purpose | Required Fields | Optional Fields |
 | :--- | :--- | :--- | :--- |
@@ -57,6 +59,10 @@ Issue a Stage-2 slice ticket:
 ```
 
 Accepted `preferredFormat` values are `UNSPECIFIED`, `COMPRESSED_V4Z_FRAMES`, `DECODED_FASTA`, and `DECODED_FASTQ`.
+
+### Live MCP Agent Simulation Evidence
+
+We tested `gemini-4-carbon-medium` (`agy` CLI headless) against `v4agent mcp-stdio` on a 24-chromosome pair (`233.9 MB` raw FASTA, deleted before agent execution). All six MCP calls returned `22,129 B` total (`0` raw DNA hits, `18/18` exact parity). After adding complete `inputSchema` helpers and `initialize.instructions`, tool errors dropped from `7` to `0`, LLM turns dropped from `7` to `4`, wall-clock time dropped from `126.17 s` to `90.84 s`, and non-cached tokens dropped from `68,109` to `47,821`. See `docs/benchmark-hg002-assembly-diff.md` for full tables.
 
 ---
 
