@@ -57,6 +57,8 @@ fn sample_footer() -> V4FooterIndex {
                 first_record_index: 0,
                 record_count: 1,
                 ontology: Some(onto.clone()),
+                original_sha256: Vec::new(),
+                sequence_sha256: Vec::new(),
             },
             FrameEntry {
                 frame_index: 1,
@@ -73,6 +75,8 @@ fn sample_footer() -> V4FooterIndex {
                 first_record_index: 1,
                 record_count: 1,
                 ontology: Some(onto.clone()),
+                original_sha256: Vec::new(),
+                sequence_sha256: Vec::new(),
             },
         ],
         records: vec![
@@ -200,6 +204,8 @@ fn one_hop_keyframe_validation_rules() {
         first_record_index: 2,
         record_count: 1,
         ontology: None,
+        original_sha256: Vec::new(),
+        sequence_sha256: Vec::new(),
     });
     assert_eq!(
         validate_one_hop_keyframes(&multi_hop),

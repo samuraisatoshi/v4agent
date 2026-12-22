@@ -64,6 +64,7 @@ async fn run_benchmark(size_mb: usize, fast_only: bool) -> Result<(), Box<dyn st
             threads: 4,
             frame_size_bytes: 256 * 1024,
             keyframe_interval: 8,
+            cdc: false,
         };
         compress_stream(fasta.as_slice(), &mut v5_archive, &v5_opts)?;
         let v5_enc_sec = t0.elapsed().as_secs_f64();
@@ -94,6 +95,7 @@ async fn run_benchmark(size_mb: usize, fast_only: bool) -> Result<(), Box<dyn st
         threads: 4,
         frame_size_bytes: 512 * 1024,
         keyframe_interval: 1,
+        cdc: false,
     };
     compress_stream(fasta.as_slice(), &mut fast_archive, &fast_opts)?;
     let fast_enc_sec = t2.elapsed().as_secs_f64();

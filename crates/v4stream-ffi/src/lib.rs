@@ -155,6 +155,7 @@ pub extern "C" fn v4stream_encoder_new(
                 } else {
                     raw.keyframe_interval as usize
                 },
+                cdc: false,
             }
         };
         let inner = match StreamEncoder::new(compress_opts) {

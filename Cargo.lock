@@ -1265,6 +1265,7 @@ dependencies = [
  "flate2",
  "rayon",
  "rustls",
+ "serde",
  "serde_json",
  "sha2",
  "v4proto",

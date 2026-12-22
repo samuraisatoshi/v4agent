@@ -300,6 +300,8 @@ pub fn compress_paired_fastq<W: Write>(
             first_record_index: 0,
             record_count: record_entries.len() as u32,
             ontology: Some(onto.clone()),
+            original_sha256: Sha256::digest(&raw_payload).to_vec(),
+            sequence_sha256: Sha256::digest(&raw_payload).to_vec(),
         }],
         records: record_entries,
         tag_postings: Vec::new(),
