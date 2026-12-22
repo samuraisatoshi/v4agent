@@ -79,6 +79,25 @@ A single reference genome approaches the ~2 bits/base entropy floor for DNA. No 
 ./target/release/v4stream slice -i /data/GRCz11.v4z --frames 0,1,2,3 -o chr1_head.fa
 ```
 
+### Compare Two Assembly Revisions Without Reading Identical Blocks
+
+Add `--cdc` when compressing assemblies you plan to diff across revisions. Content-defined chunking resynchronizes boundaries after insertions and deletions. `v4stream diff` compares line-wrap-invariant `sequence_sha256` frame fingerprints from the footer alone.
+
+```sh
+v4stream compress --profile stream-optimized --cdc --frame-size 256K --keyframe-interval 1 \
+  -i hg002v1.1.fasta.gz -o hg002v1.1.cdc.v4z
+
+v4stream compress --profile stream-optimized --cdc --frame-size 256K --keyframe-interval 1 \
+  -i hg002v1.2.fasta.gz -o hg002v1.2.cdc.v4z
+
+v4stream diff -a hg002v1.1.cdc.v4z -b hg002v1.2.cdc.v4z \
+  --extract-divergent-a div_v1.1.fa --extract-divergent-b div_v1.2.fa
+```
+
+On the diploid T2T `HG002 v1.1` vs `v1.2` pair (`6.10 GB` raw each, `612` fixes), Stage 1 read `0.25%` of each archive in `0.04 s`. Stage 2 skipped `96.74%` of both `.v4z` files and extracted all `607` divergent blocks in `1.49 s`.
+
+Block-hash skipping does not bypass heterozygous maternal vs paternal haplotypes (`~1` variant per `kb`). For those comparisons, use targeted locus queries instead of global frame diffs.
+
 ### Optional Internal HTTP Range Slicing
 
 If your lab serves `.v4z` files from an internal web server supporting HTTP Range requests, pass the URL directly to `inspect`, `query`, or `slice`. The client downloads only the footer index, the target founder frame, and the target delta frame.

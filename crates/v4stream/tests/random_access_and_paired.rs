@@ -68,6 +68,7 @@ fn footer_query_without_decompressing_dna() {
         threads: 2,
         frame_size_bytes: 4096,
         keyframe_interval: 4,
+        cdc: false,
     };
     compress_stream(fasta.as_slice(), &mut archive_bytes, &opts).expect("compress");
 
@@ -93,6 +94,7 @@ fn http_range_fetches_only_trailer_footer_founder_and_target() {
         threads: 2,
         frame_size_bytes: 4096,
         keyframe_interval: 4,
+        cdc: false,
     };
     let footer = compress_stream(fasta.as_slice(), &mut archive_bytes, &opts).expect("compress");
     assert!(footer.frames.len() >= 10);
@@ -405,6 +407,7 @@ fn http_range_redirect_and_auth_header() {
         threads: 2,
         frame_size_bytes: 4096,
         keyframe_interval: 4,
+        cdc: false,
     };
     let footer = compress_stream(fasta.as_slice(), &mut archive_bytes, &opts).expect("compress");
     let target_rec = footer
@@ -458,6 +461,7 @@ fn https_tls_range_fetches_founder_and_target_end_to_end() {
         threads: 2,
         frame_size_bytes: 4096,
         keyframe_interval: 4,
+        cdc: false,
     };
     let footer = compress_stream(fasta.as_slice(), &mut archive_bytes, &opts).expect("compress");
     let target_rec = footer
