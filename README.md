@@ -81,13 +81,16 @@ flowchart TD
 Run standalone streaming compression, seekable footer inspection, and unified HTTP gateway serving directly from Cargo binaries:
 
 ```bash
-v4stream compress --profile stream-optimized --cdc -i reads.fa -o reads.v4z
+v4stream compress --profile stream-optimized --cdc --streaming -t 4 -i reads.fa -o reads.v4z
 v4stream decompress -i reads.v4z -o restored.fa
 v4stream inspect -i reads.v4z
 v4stream slice -i reads.v4z --tag gene=TP53 -o tp53.fa
-v4stream diff -a assembly_v1.v4z -b assembly_v2.v4z
-v4agent serve --bind 127.0.0.1:8080
-v4agent mcp-stdio
+v4stream slice -i reads.v4z --region chr17:1000-2500 -o locus.fa
+v4stream slice -i reads.v4z --bed targets.bed -o targets.fa
+v4stream diff -a assembly_v1.v4z -b assembly_v2.v4z --emit-edits --paired-prefix out_blocks
+v4stream diff-cohort --archives a.v4z,b.v4z,c.v4z --json
+v4agent serve --bind 127.0.0.1:8080 --archive-dir /data/genomes
+v4agent mcp-stdio --archive-dir /data/genomes
 v4agent grpc --bind 127.0.0.1:50051
 v4agent benchmark --size-mb 32
 ```
