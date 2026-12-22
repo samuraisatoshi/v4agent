@@ -194,3 +194,76 @@ async fn connectrpc_diff_archives_endpoint() {
 
     handle.abort();
 }
+
+#[test]
+fn mcp_initialize_instructions_and_complete_input_schemas() {
+    let mcp = McpServer::new(ControlPlane::new(ControlLimits::default()));
+
+    let init_resp: Value = serde_json::from_str(
+        &mcp.handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#)
+            .expect("initialize"),
+    )
+    .expect("parse initialize");
+    let instructions = init_resp["result"]["instructions"]
+        .as_str()
+        .expect("instructions string");
+    assert!(!instructions.is_empty());
+    assert!(instructions.contains("archiveUri"));
+    assert!(instructions.contains("tagFilters"));
+
+    let list_resp: Value = serde_json::from_str(
+        &mcp.handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+            .expect("tools/list"),
+    )
+    .expect("parse tools/list");
+    let tools = list_resp["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 5);
+
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["additionalProperties"], json!(false), "{name} additionalProperties");
+        let props = schema["properties"].as_object().expect("properties object");
+        for (prop_name, prop_def) in props {
+            let desc = prop_def["description"].as_str().unwrap_or("");
+            assert!(!desc.is_empty(), "{name}.{prop_name} missing description");
+        }
+        if name == "search_headers" || name == "issue_slice_ticket" {
+            let items = &props["tagFilters"]["items"];
+            assert_eq!(items["type"], "object");
+            assert_eq!(items["additionalProperties"], json!(false));
+            assert_eq!(items["required"], json!(["key", "value"]));
+            assert_eq!(items["properties"]["key"]["type"], "string");
+            assert_eq!(items["properties"]["value"]["type"], "string");
+        }
+        if name == "issue_slice_ticket" {
+            assert_eq!(
+                props["preferredFormat"]["enum"],
+                json!([
+                    "UNSPECIFIED",
+                    "COMPRESSED_V4Z_FRAMES",
+                    "DECODED_FASTA",
+                    "DECODED_FASTQ"
+                ])
+            );
+        }
+    }
+
+    let bad_call = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "search_headers",
+            "arguments": {
+                "archiveUri": "/tmp/missing.v4z",
+                "tagFilters": ["gene=TP53"]
+            }
+        }
+    })
+    .to_string();
+    let bad_resp: Value = serde_json::from_str(&mcp.handle_line(&bad_call).expect("bad call"))
+        .expect("parse bad call");
+    let err_msg = bad_resp["error"]["message"].as_str().expect("error message");
+    assert!(err_msg.contains("\"key\": \"gene\", \"value\": \"TP53\""), "{err_msg}");
+}

@@ -156,7 +156,8 @@ impl McpServer {
                     "serverInfo": {
                         "name": "v4agent",
                         "version": env!("CARGO_PKG_VERSION")
-                    }
+                    },
+                    "instructions": "Two-stage .v4z gateway: Stage-1 tools inspect only the footer index and never return raw DNA. Use exact camelCase keys: archiveUri (inspect, search_headers, issue_slice_ticket), archiveA and archiveB (ontological_diff, diff_archives), and tagFilters as [{\"key\":\"gene\",\"value\":\"TP53\"}]. Archive paths accept local paths, file:// URIs, or http(s):// range URLs."
                 }
             }),
             "ping" => json!({
@@ -174,9 +175,13 @@ impl McpServer {
                             "description": "Inspect .v4z footer metadata and ontological summary without raw DNA",
                             "inputSchema": {
                                 "type": "object",
+                                "additionalProperties": false,
                                 "required": ["archiveUri"],
                                 "properties": {
-                                    "archiveUri": { "type": "string" }
+                                    "archiveUri": {
+                                        "type": "string",
+                                        "description": "Local path, file:// URI, or http(s):// range URL of the .v4z archive."
+                                    }
                                 }
                             }
                         },
@@ -185,12 +190,42 @@ impl McpServer {
                             "description": "Query accessions and bracketed header tags from .v4z footer index",
                             "inputSchema": {
                                 "type": "object",
+                                "additionalProperties": false,
                                 "required": ["archiveUri"],
                                 "properties": {
-                                    "archiveUri": { "type": "string" },
-                                    "accessions": { "type": "array", "items": { "type": "string" } },
-                                    "tagFilters": { "type": "array" },
-                                    "limit": { "type": "integer" }
+                                    "archiveUri": {
+                                        "type": "string",
+                                        "description": "Local path, file:// URI, or http(s):// range URL of the .v4z archive."
+                                    },
+                                    "accessions": {
+                                        "type": "array",
+                                        "description": "Optional list of exact record accessions to match, e.g. [\"chr17\", \"chrM\"].",
+                                        "items": { "type": "string" }
+                                    },
+                                    "tagFilters": {
+                                        "type": "array",
+                                        "description": "Optional bracketed header tag filters as key/value objects, e.g. [{\"key\":\"gene\",\"value\":\"TP53\"}].",
+                                        "items": {
+                                            "type": "object",
+                                            "required": ["key", "value"],
+                                            "additionalProperties": false,
+                                            "properties": {
+                                                "key": {
+                                                    "type": "string",
+                                                    "description": "Bracketed header tag key, e.g. \"gene\"."
+                                                },
+                                                "value": {
+                                                    "type": "string",
+                                                    "description": "Exact tag value, e.g. \"TP53\"."
+                                                }
+                                            }
+                                        }
+                                    },
+                                    "limit": {
+                                        "type": "integer",
+                                        "minimum": 1,
+                                        "description": "Maximum number of matching records to return (capped by server max_records)."
+                                    }
                                 }
                             }
                         },
@@ -199,10 +234,17 @@ impl McpServer {
                             "description": "Compare Kimura V4 ontological summaries between two .v4z archives",
                             "inputSchema": {
                                 "type": "object",
+                                "additionalProperties": false,
                                 "required": ["archiveA", "archiveB"],
                                 "properties": {
-                                    "archiveA": { "type": "string" },
-                                    "archiveB": { "type": "string" }
+                                    "archiveA": {
+                                        "type": "string",
+                                        "description": "Local path, file:// URI, or http(s):// range URL of baseline archive A."
+                                    },
+                                    "archiveB": {
+                                        "type": "string",
+                                        "description": "Local path, file:// URI, or http(s):// range URL of target archive B."
+                                    }
                                 }
                             }
                         },
@@ -211,13 +253,31 @@ impl McpServer {
                             "description": "Compare two .v4z assemblies using footer frame fingerprints without reading DNA frames",
                             "inputSchema": {
                                 "type": "object",
+                                "additionalProperties": false,
                                 "required": ["archiveA", "archiveB"],
                                 "properties": {
-                                    "archiveA": { "type": "string" },
-                                    "archiveB": { "type": "string" },
-                                    "strictBytes": { "type": "boolean" },
-                                    "maxRecordDiffs": { "type": "integer" },
-                                    "maxFrameIndices": { "type": "integer" }
+                                    "archiveA": {
+                                        "type": "string",
+                                        "description": "Local path, file:// URI, or http(s):// range URL of baseline archive A."
+                                    },
+                                    "archiveB": {
+                                        "type": "string",
+                                        "description": "Local path, file:// URI, or http(s):// range URL of target archive B."
+                                    },
+                                    "strictBytes": {
+                                        "type": "boolean",
+                                        "description": "If true, compare raw original_sha256 instead of line-wrap-invariant sequence_sha256. Defaults to false."
+                                    },
+                                    "maxRecordDiffs": {
+                                        "type": "integer",
+                                        "minimum": 1,
+                                        "description": "Maximum number of per-record diff entries returned. Defaults to 256."
+                                    },
+                                    "maxFrameIndices": {
+                                        "type": "integer",
+                                        "minimum": 1,
+                                        "description": "Maximum number of divergent frame indices returned per list. Defaults to 256."
+                                    }
                                 }
                             }
                         },
@@ -226,15 +286,56 @@ impl McpServer {
                             "description": "Issue deterministic Stage-1 ProtoJSON SliceManifest and SHA-256 SliceTicket",
                             "inputSchema": {
                                 "type": "object",
+                                "additionalProperties": false,
                                 "required": ["archiveUri"],
                                 "properties": {
-                                    "archiveUri": { "type": "string" },
-                                    "accessions": { "type": "array", "items": { "type": "string" } },
-                                    "tagFilters": { "type": "array" },
-                                    "maxRecords": { "type": "integer" },
-                                    "maxDecodedBytes": { "type": "integer" },
-                                    "preferredFormat": { "type": "string" },
-                                    "includeOntologyDiff": { "type": "boolean" }
+                                    "archiveUri": {
+                                        "type": "string",
+                                        "description": "Local path, file:// URI, or http(s):// range URL of the .v4z archive."
+                                    },
+                                    "accessions": {
+                                        "type": "array",
+                                        "description": "Optional list of exact record accessions to extract, e.g. [\"chrM\"].",
+                                        "items": { "type": "string" }
+                                    },
+                                    "tagFilters": {
+                                        "type": "array",
+                                        "description": "Optional bracketed header tag filters as key/value objects, e.g. [{\"key\":\"gene\",\"value\":\"TP53\"}].",
+                                        "items": {
+                                            "type": "object",
+                                            "required": ["key", "value"],
+                                            "additionalProperties": false,
+                                            "properties": {
+                                                "key": {
+                                                    "type": "string",
+                                                    "description": "Bracketed header tag key, e.g. \"gene\"."
+                                                },
+                                                "value": {
+                                                    "type": "string",
+                                                    "description": "Exact tag value, e.g. \"TP53\"."
+                                                }
+                                            }
+                                        }
+                                    },
+                                    "maxRecords": {
+                                        "type": "integer",
+                                        "minimum": 1,
+                                        "description": "Maximum number of records permitted in the Stage-2 slice (capped by server limit)."
+                                    },
+                                    "maxDecodedBytes": {
+                                        "type": "integer",
+                                        "minimum": 1,
+                                        "description": "Maximum decoded bytes permitted in the Stage-2 slice (capped by server limit)."
+                                    },
+                                    "preferredFormat": {
+                                        "type": "string",
+                                        "enum": ["UNSPECIFIED", "COMPRESSED_V4Z_FRAMES", "DECODED_FASTA", "DECODED_FASTQ"],
+                                        "description": "Desired Stage-2 payload format. Defaults to UNSPECIFIED (decoded source format)."
+                                    },
+                                    "includeOntologyDiff": {
+                                        "type": "boolean",
+                                        "description": "Include Kimura V4 archive ontology summary in the manifest. Defaults to true."
+                                    }
                                 }
                             }
                         }
@@ -282,15 +383,25 @@ impl McpServer {
 
         match name {
             "inspect" => {
-                let parsed: InspectArgs = serde_json::from_value(args)
-                    .map_err(|e| AgentError::new(AgentErrorCode::ErrInvalidParams, e.to_string()))?;
+                let parsed: InspectArgs = serde_json::from_value(args).map_err(|e| {
+                    AgentError::new(
+                        AgentErrorCode::ErrInvalidParams,
+                        format!("{e}; expected {{\"archiveUri\": \"...\"}}"),
+                    )
+                })?;
                 let report = self.control.inspect(&parsed.archive_uri)?;
                 serde_json::to_string(&report)
                     .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))
             }
             "search_headers" => {
-                let parsed: SearchHeadersArgs = serde_json::from_value(args)
-                    .map_err(|e| AgentError::new(AgentErrorCode::ErrInvalidParams, e.to_string()))?;
+                let parsed: SearchHeadersArgs = serde_json::from_value(args).map_err(|e| {
+                    AgentError::new(
+                        AgentErrorCode::ErrInvalidParams,
+                        format!(
+                            "{e}; expected {{\"archiveUri\": \"...\", \"tagFilters\": [{{\"key\": \"gene\", \"value\": \"TP53\"}}]}}"
+                        ),
+                    )
+                })?;
                 let tfs: Vec<TagFilter> = parsed
                     .tag_filters
                     .into_iter()
@@ -309,8 +420,12 @@ impl McpServer {
                     .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))
             }
             "ontological_diff" => {
-                let parsed: OntologicalDiffArgs = serde_json::from_value(args)
-                    .map_err(|e| AgentError::new(AgentErrorCode::ErrInvalidParams, e.to_string()))?;
+                let parsed: OntologicalDiffArgs = serde_json::from_value(args).map_err(|e| {
+                    AgentError::new(
+                        AgentErrorCode::ErrInvalidParams,
+                        format!("{e}; expected {{\"archiveA\": \"...\", \"archiveB\": \"...\"}}"),
+                    )
+                })?;
                 let report = self
                     .control
                     .ontological_diff(&parsed.archive_a, &parsed.archive_b)?;
@@ -318,8 +433,12 @@ impl McpServer {
                     .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))
             }
             "diff_archives" => {
-                let parsed: DiffArchivesArgs = serde_json::from_value(args)
-                    .map_err(|e| AgentError::new(AgentErrorCode::ErrInvalidParams, e.to_string()))?;
+                let parsed: DiffArchivesArgs = serde_json::from_value(args).map_err(|e| {
+                    AgentError::new(
+                        AgentErrorCode::ErrInvalidParams,
+                        format!("{e}; expected {{\"archiveA\": \"...\", \"archiveB\": \"...\"}}"),
+                    )
+                })?;
                 let report = self.control.diff_archives(
                     &parsed.archive_a,
                     &parsed.archive_b,
@@ -331,8 +450,14 @@ impl McpServer {
                     .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))
             }
             "issue_slice_ticket" => {
-                let parsed: IssueSliceTicketArgs = serde_json::from_value(args)
-                    .map_err(|e| AgentError::new(AgentErrorCode::ErrInvalidParams, e.to_string()))?;
+                let parsed: IssueSliceTicketArgs = serde_json::from_value(args).map_err(|e| {
+                    AgentError::new(
+                        AgentErrorCode::ErrInvalidParams,
+                        format!(
+                            "{e}; expected {{\"archiveUri\": \"...\", \"accessions\": [\"chrM\"], \"tagFilters\": [{{\"key\": \"gene\", \"value\": \"TP53\"}}]}}"
+                        ),
+                    )
+                })?;
                 let req = QueryRequest {
                     archive_uri: parsed.archive_uri,
                     accessions: parsed.accessions,

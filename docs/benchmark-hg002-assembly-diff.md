@@ -76,7 +76,56 @@ Even when matching frames globally by `sequence_sha256` multiset or by paired au
 
 ---
 
-## 5. Reproduction Commands
+## 5. Live LLM Agent MCP Simulation and Schema Helper Evidence
+
+We connected a live online LLM agent (`gemini-4-carbon-medium` via `agy` CLI headless) to `v4agent mcp-stdio`. The simulation used a deterministic 24-chromosome pair (`chr1..chr22`, `chrX`, `chrM`, `15` curated edits across `chr1..chr10`, `233,868,251 B` raw FASTA total). We deleted the raw `.fa` files before the agent started so only compressed `.v4z` files remained.
+
+The agent ran six MCP calls: two `inspect` calls, one `search_headers` call (`gene=TP53`), two `diff_archives` calls (CDC and Fixed), and one `issue_slice_ticket` call (`chrM`). All values matched `v4stream diff` ground truth exactly (`18/18` checks).
+
+### Per-Tool MCP Payload Sizes vs Raw FASTA
+
+| MCP Tool Call | Payload Bytes |
+| :--- | ---: |
+| `inspect` (`v1` CDC) | `664` |
+| `inspect` (`v2` CDC) | `664` |
+| `search_headers` (`gene=TP53`) | `293` |
+| `diff_archives` (CDC pair) | `7,649` |
+| `diff_archives` (Fixed pair) | `11,524` |
+| `issue_slice_ticket` (`chrM`) | `1,335` |
+| Total (all 6 MCP calls) | `22,129` |
+| Raw FASTA pair (excluded from context) | `233,868,251` |
+
+The total MCP payload was `22,129 B` (`21.6 KiB`), which is over `99.99%` smaller than the `233.9 MB` raw FASTA pair. Regex scanning across the full session trace confirmed `0` raw DNA sequences of `30 bp` or longer.
+
+### Before vs. After MCP Schema Helpers
+
+The first live run exposed parameter-discovery friction because `tagFilters` lacked an `items` object schema and `initialize` omitted usage `instructions`. We enriched `crates/v4agent/src/mcp.rs` with:
+
+- `initialize.instructions` stating the two-stage protocol and exact camelCase keys.
+- `additionalProperties: false` and explicit `description` strings on every property across all five tools.
+- Full `tagFilters` item schema requiring string `key` and `value` fields.
+- `preferredFormat` enum values and `minimum: 1` bounds on integer limits.
+- Actionable `ErrInvalidParams` examples on malformed arguments.
+
+| Metric | Before Schema Helpers | After Schema Helpers | Change |
+| :--- | ---: | ---: | ---: |
+| LLM reasoning turns | `7` | `4` | `-43%` |
+| Total tool calls | `22` | `12` | `-45%` |
+| Tool errors | `7` | `0` | `-100%` |
+| Wall-clock time (s) | `126.17` | `90.84` | `-28%` |
+| Input tokens | `59,888` | `40,018` | `-33%` |
+| Output tokens | `8,221` | `7,803` | `-5%` |
+| Thinking tokens | `5,955` | `6,471` | `+9%` |
+| Cache read tokens | `211,595` | `81,107` | `-62%` |
+| Total non-cached tokens | `68,109` | `47,821` | `-30%` |
+| Ground-truth parity | `18/18` | `18/18` | Exact |
+| Raw DNA hits (`[ACGT]{30,}`) | `0` | `0` | Clean |
+
+The updated schemas removed all `7` tool errors and lowered non-cached tokens by `30%`, cache reads by `62%`, and wall-clock time by `28%`. Note that this live agent simulation used the `233.9 MB` 24-chromosome pair; the `6.10 GB` `HG002` `diff_archives` MCP payload measured `19,918 B`.
+
+---
+
+## 6. Reproduction Commands
 
 ```sh
 v4stream compress --profile stream-optimized --cdc --frame-size 256K --keyframe-interval 1 -t 10 \
