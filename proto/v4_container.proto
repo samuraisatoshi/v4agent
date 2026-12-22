@@ -57,6 +57,8 @@ message FrameEntry {
   uint32 first_record_index = 12;
   uint32 record_count = 13;
   OntologicalDeltaSummary ontology = 14;
+  bytes original_sha256 = 15;
+  bytes sequence_sha256 = 16;
 }
 
 message RecordIndexEntry {

@@ -73,10 +73,11 @@ flowchart TD
 Run standalone streaming compression, seekable footer inspection, and unified HTTP gateway serving directly from Cargo binaries:
 
 ```bash
-v4stream compress --profile stream-optimized -i reads.fa -o reads.v4z
+v4stream compress --profile stream-optimized --cdc -i reads.fa -o reads.v4z
 v4stream decompress -i reads.v4z -o restored.fa
 v4stream inspect -i reads.v4z
 v4stream slice -i reads.v4z --tag gene=TP53 -o tp53.fa
+v4stream diff -a assembly_v1.v4z -b assembly_v2.v4z
 v4agent serve --bind 127.0.0.1:8080
 v4agent mcp-stdio
 v4agent grpc --bind 127.0.0.1:50051
@@ -93,9 +94,10 @@ v4agent benchmark --size-mb 32
 | `GRCz11` (`1.70 GB`) `stream-optimized` ratio | `4.037x` | Smaller than `xz -6` / `zstd -19` |
 | `stream-optimized` `1 MiB` founder block read | `4.12 ms` | Direct `O(1)` seek |
 | Stage 1 context token reduction | `> 99.9%` | `ProtoJSON` manifest |
+| `HG002 v1.1` vs `v1.2` CDC diff skipped bytes | `96.74%` | `0.25%` Stage-1 read |
 | `SPOCK` unbounded induction proofs | `PASS` | `spec/*.spock` (`z3`) |
 
-See [docs/benchmark-real-1.5gb-and-antithesis.md](docs/benchmark-real-1.5gb-and-antithesis.md) for the full `GRCz11` benchmark report and adversarial review.
+See [docs/benchmark-real-1.5gb-and-antithesis.md](docs/benchmark-real-1.5gb-and-antithesis.md) for the `GRCz11` benchmark report and [docs/benchmark-hg002-assembly-diff.md](docs/benchmark-hg002-assembly-diff.md) for the `HG002` assembly diff and CDC report.
 
 ---
 

@@ -1,4 +1,5 @@
 pub mod chunker;
+pub mod diff;
 pub mod engine;
 pub mod error;
 pub mod fast;
@@ -7,6 +8,10 @@ pub mod index;
 pub mod paired;
 pub mod streaming;
 
+pub use diff::{
+    diff_archives, diff_footers, diff_indexed_archives, ArchiveDiffSummary, DiffOptions,
+    RecordDiffEntry,
+};
 pub use engine::{compress_stream, decompress_stream, CompressOptions, CompressionProfile};
 pub use error::StreamError;
 pub use http_range::HttpRangeSource;

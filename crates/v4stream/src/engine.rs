@@ -12,7 +12,7 @@ use v4proto::{
     validate_one_hop_keyframes, FooterError, FooterTrailer, FOOTER_MAGIC, FOOTER_TRAILER_BYTES,
 };
 
-use crate::chunker::{chunk_records, RecordChunk};
+use crate::chunker::{chunk_records_with_mode, compute_sequence_sha256, RecordChunk};
 use crate::error::StreamError;
 use crate::fast::{compress_fast_frame, decompress_fast_frame, inspect_fast_frame_header, FAST_HEADER_BYTES, FAST_MAGIC};
 
@@ -52,6 +52,7 @@ pub struct CompressOptions {
     pub threads: usize,
     pub frame_size_bytes: usize,
     pub keyframe_interval: usize,
+    pub cdc: bool,
 }
 
 impl CompressOptions {
@@ -60,6 +61,11 @@ impl CompressOptions {
         if matches!(profile, CompressionProfile::MaxCompression) {
             self.fast_mode = false;
         }
+        self
+    }
+
+    pub fn with_cdc(mut self, cdc: bool) -> Self {
+        self.cdc = cdc;
         self
     }
 
@@ -77,6 +83,7 @@ impl Default for CompressOptions {
             threads: 0,
             frame_size_bytes: 256 * 1024,
             keyframe_interval: 8,
+            cdc: false,
         }
     }
 }
@@ -86,6 +93,8 @@ struct EncodedChunkResult {
     original_bytes: u64,
     dna_bases: u64,
     original_crc32: u32,
+    original_sha256: Vec<u8>,
+    sequence_sha256: Vec<u8>,
     frame_version: u32,
     kind: FrameKind,
     has_founder: bool,
@@ -149,6 +158,8 @@ fn to_sys_profile(profile: CompressionProfile) -> v4zip_sys::CompressionProfile 
 fn encode_fast_chunk(chunk: &RecordChunk, fastq: bool) -> Result<EncodedChunkResult, StreamError> {
     let frame_bytes = compress_fast_frame(&chunk.bytes, fastq)?;
     let crc = v4proto::crc32(&chunk.bytes);
+    let orig_sha = Sha256::digest(&chunk.bytes).to_vec();
+    let seq_sha = compute_sequence_sha256(&chunk.bytes, fastq);
     let onto = OntologicalDeltaSummary {
         total_bases: chunk.total_bases,
         literal_bases: chunk.total_bases,
@@ -160,6 +171,8 @@ fn encode_fast_chunk(chunk: &RecordChunk, fastq: bool) -> Result<EncodedChunkRes
         original_bytes: chunk.bytes.len() as u64,
         dna_bases: chunk.total_bases,
         original_crc32: crc,
+        original_sha256: orig_sha,
+        sequence_sha256: seq_sha,
         frame_version: 1,
         kind: FrameKind::FastZstd,
         has_founder: false,
@@ -181,6 +194,8 @@ fn encode_independent_chunk(
         to_sys_profile(profile),
     )?;
     let crc = v4proto::crc32(&chunk.bytes);
+    let orig_sha = Sha256::digest(&chunk.bytes).to_vec();
+    let seq_sha = compute_sequence_sha256(&chunk.bytes, fastq);
     let onto = ontology_from_frame(&frame_bytes, chunk.bytes.len() as u64, crc);
     let kind = if profile == CompressionProfile::StreamOptimized {
         FrameKind::StreamOptimized
@@ -192,6 +207,8 @@ fn encode_independent_chunk(
         original_bytes: chunk.bytes.len() as u64,
         dna_bases: onto.total_bases,
         original_crc32: crc,
+        original_sha256: orig_sha,
+        sequence_sha256: seq_sha,
         frame_version: 5,
         kind,
         has_founder: false,
@@ -213,12 +230,16 @@ fn encode_founder_group(
         to_sys_profile(profile),
     )?;
     let founder_crc = v4proto::crc32(&chunks[0].bytes);
+    let founder_orig_sha = Sha256::digest(&chunks[0].bytes).to_vec();
+    let founder_seq_sha = compute_sequence_sha256(&chunks[0].bytes, fastq);
     let founder_onto = ontology_from_frame(&founder_frame, chunks[0].bytes.len() as u64, founder_crc);
     out.push(EncodedChunkResult {
         frame_bytes: founder_frame,
         original_bytes: chunks[0].bytes.len() as u64,
         dna_bases: founder_onto.total_bases,
         original_crc32: founder_crc,
+        original_sha256: founder_orig_sha,
+        sequence_sha256: founder_seq_sha,
         frame_version: 5,
         kind: FrameKind::FounderKeyframe,
         has_founder: false,
@@ -230,12 +251,16 @@ fn encode_founder_group(
         let delta_frame =
             founder_enc.compress_delta(&chunk.bytes, fastq, chunk.fasta_continuation)?;
         let crc = v4proto::crc32(&chunk.bytes);
+        let orig_sha = Sha256::digest(&chunk.bytes).to_vec();
+        let seq_sha = compute_sequence_sha256(&chunk.bytes, fastq);
         let onto = ontology_from_frame(&delta_frame, chunk.bytes.len() as u64, crc);
         out.push(EncodedChunkResult {
             frame_bytes: delta_frame,
             original_bytes: chunk.bytes.len() as u64,
             dna_bases: onto.total_bases,
             original_crc32: crc,
+            original_sha256: orig_sha,
+            sequence_sha256: seq_sha,
             frame_version: 5,
             kind: FrameKind::Delta1hop,
             has_founder: true,
@@ -271,7 +296,7 @@ pub fn compress_stream<R: Read, W: Write>(
     opts: &CompressOptions,
 ) -> Result<V4FooterIndex, StreamError> {
     let (chunks, archive_sha256, total_original_bytes) =
-        chunk_records(reader, opts.fastq, opts.frame_size_bytes)?;
+        chunk_records_with_mode(reader, opts.fastq, opts.frame_size_bytes, opts.cdc)?;
 
     let pool = build_pool(opts.threads)?;
     let encoded_frames: Vec<EncodedChunkResult> = if chunks.is_empty() {
@@ -335,6 +360,8 @@ pub fn compress_stream<R: Read, W: Write>(
             first_record_index,
             record_count,
             ontology: enc.ontology.clone(),
+            original_sha256: enc.original_sha256.clone(),
+            sequence_sha256: enc.sequence_sha256.clone(),
         });
 
         for rec in &chunk.records {

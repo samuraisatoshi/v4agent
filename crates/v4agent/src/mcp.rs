@@ -49,6 +49,17 @@ struct OntologicalDiffArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct DiffArchivesArgs {
+    archive_a: String,
+    archive_b: String,
+    #[serde(default)]
+    strict_bytes: bool,
+    max_record_diffs: Option<usize>,
+    max_frame_indices: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct IssueSliceTicketArgs {
     archive_uri: String,
     #[serde(default)]
@@ -196,6 +207,21 @@ impl McpServer {
                             }
                         },
                         {
+                            "name": "diff_archives",
+                            "description": "Compare two .v4z assemblies using footer frame fingerprints without reading DNA frames",
+                            "inputSchema": {
+                                "type": "object",
+                                "required": ["archiveA", "archiveB"],
+                                "properties": {
+                                    "archiveA": { "type": "string" },
+                                    "archiveB": { "type": "string" },
+                                    "strictBytes": { "type": "boolean" },
+                                    "maxRecordDiffs": { "type": "integer" },
+                                    "maxFrameIndices": { "type": "integer" }
+                                }
+                            }
+                        },
+                        {
                             "name": "issue_slice_ticket",
                             "description": "Issue deterministic Stage-1 ProtoJSON SliceManifest and SHA-256 SliceTicket",
                             "inputSchema": {
@@ -288,6 +314,19 @@ impl McpServer {
                 let report = self
                     .control
                     .ontological_diff(&parsed.archive_a, &parsed.archive_b)?;
+                serde_json::to_string(&report)
+                    .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))
+            }
+            "diff_archives" => {
+                let parsed: DiffArchivesArgs = serde_json::from_value(args)
+                    .map_err(|e| AgentError::new(AgentErrorCode::ErrInvalidParams, e.to_string()))?;
+                let report = self.control.diff_archives(
+                    &parsed.archive_a,
+                    &parsed.archive_b,
+                    parsed.strict_bytes,
+                    parsed.max_record_diffs,
+                    parsed.max_frame_indices,
+                )?;
                 serde_json::to_string(&report)
                     .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))
             }
