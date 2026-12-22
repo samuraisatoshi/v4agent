@@ -95,6 +95,8 @@ v4agent benchmark --size-mb 32
 | `stream-optimized` `1 MiB` founder block read | `4.12 ms` | Direct `O(1)` seek |
 | Stage 1 context token reduction | `> 99.9%` | `ProtoJSON` manifest |
 | `HG002 v1.1` vs `v1.2` CDC diff skipped bytes | `96.74%` | `0.25%` Stage-1 read |
+| Live MCP agent (`gemini-4-carbon-medium`) | `18/18` parity | `0` tool errors, `0` raw DNA |
+| Live MCP payload vs `233.9 MB` raw FASTA | `22.1 KiB` | `> 99.99%` reduction |
 | `SPOCK` unbounded induction proofs | `PASS` | `spec/*.spock` (`z3`) |
 
 See [docs/benchmark-real-1.5gb-and-antithesis.md](docs/benchmark-real-1.5gb-and-antithesis.md) for the `GRCz11` benchmark report and [docs/benchmark-hg002-assembly-diff.md](docs/benchmark-hg002-assembly-diff.md) for the `HG002` assembly diff and CDC report.
@@ -122,7 +124,7 @@ If you use `v4agent` or `v4stream` in academic projects or derivative research, 
 @software{chagas2026v4agent,
   author  = {Chagas, J{\'u}lio F{\'a}bio de O.},
   title   = {v4agent and v4stream: Streaming Biological Compression and Agent Gateway Platform},
-  version = {0.1.0},
+  version = {0.1.1},
   year    = {2026},
   url     = {https://github.com/samuraisatoshi/v4agent},
   note    = {Built on the v4zip Klein four-group ontological codec}
