@@ -152,6 +152,7 @@ See [docs/benchmark-real-1.5gb-and-antithesis.md](docs/benchmark-real-1.5gb-and-
 Read the EN-US researcher wiki in [wiki/Home.md](wiki/Home.md) for local setup, economic rationale, protocol contracts, and compression profile guidance:
 
 - [Home](wiki/Home.md) — Core two-stage concept and local-first architecture.
+- [Practical Use Cases](wiki/Practical-Use-Cases.md) — Short practical workflows, MCP agent prompts, input/output diagrams, and automation recipes.
 - [Why It Matters](wiki/Why-It-Matters.md) — Token savings, direct compressed search, streaming concurrency, and plane separation.
 - [Quickstart MCP](wiki/Quickstart-MCP.md) — Connect `v4agent` to Claude Desktop, Claude Code CLI, Antigravity, and Cursor.
 - [Workbench Integrations](wiki/Workbench-Integrations.md) — Step-by-step MCP and ACP setup for Claude, Codex, OpenCode, Antigravity (Desktop & `agy` CLI), Cursor, and xAI Grok.
