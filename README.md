@@ -10,6 +10,14 @@ This workspace builds a standalone streaming biological compression library (`v4
 
 ## Live Demo
 
+### Cross-Platform Install, Setup TUI, and v0.2.1 Walkthrough
+
+Watch the `32 s` overview showing Homebrew install, `v4agent setup`, bare GenBank pairing (`22/22`), `1,250x` *TP53* slicing, and cohort diffs. Open the full `1280×720` video at [docs/assets/v4agent-v0.2.1-playful-demo.mp4](docs/assets/v4agent-v0.2.1-playful-demo.mp4) (`701 KB`).
+
+<p align="center">
+  <img src="docs/assets/v4agent-v0.2.1-playful-demo.gif" alt="v4agent and v4stream v0.2.1 playful walkthrough" width="100%">
+</p>
+
 Watch the real two-stage workflow capture (`v4stream compress` -> `v4agent mcp-stdio` -> `SliceTicket` -> verified `v4stream slice`). Open the full `1280×720` video at [docs/assets/v4agent-demo.mp4](docs/assets/v4agent-demo.mp4).
 
 <p align="center">
