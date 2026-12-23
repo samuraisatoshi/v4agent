@@ -1,3 +1,5 @@
+extern crate zstd_sys;
+
 use std::ffi::CStr;
 use std::fmt;
 

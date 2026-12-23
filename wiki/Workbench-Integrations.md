@@ -14,9 +14,9 @@ Pick the single mode that matches your workbench:
 | ACP orchestrators, xAI Grok clients, notebooks, local HTTP MCP | Local HTTP gateway | `v4agent serve --bind 127.0.0.1:8080` | `8080` (localhost) |
 | Dedicated binary DNA streaming to scientific scripts | gRPC data plane | `v4agent grpc --bind 127.0.0.1:50051` | `50051` (localhost) |
 
-> **Tip for first-time users:** Start with `v4agent mcp-stdio`. It opens zero network ports and launches automatically when your AI app opens.
+> **Tip for first-time users:** Run `v4agent setup` to launch the interactive TUI wizard. It detects installed workbenches, previews config merges, creates timestamped backups, and runs `v4agent doctor`. For manual setup, start with `v4agent mcp-stdio`.
 
-Before editing any config file, build the release binaries once and note the absolute path (for example `/Users/you/v4agent/target/release/v4agent` on macOS or `/home/you/v4agent/target/release/v4agent` on Linux):
+Install prebuilt binaries via Homebrew (`brew tap samuraisatoshi/tap && brew trust samuraisatoshi/tap && brew install v4agent`), `scripts/install.sh` (macOS/Linux), or `scripts/install.ps1` (Windows). Alternatively, build from source once and note the absolute path:
 
 ```sh
 cargo build --release --workspace

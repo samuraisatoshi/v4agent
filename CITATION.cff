@@ -2,7 +2,7 @@ cff-version: 1.2.0
 title: "v4agent and v4stream Platform"
 message: "If you use v4agent or v4stream in academic work or derivative research, cite both this software and the underlying v4zip engine. Academic use and academic derivatives are free under LICENSE v1.1; commercial use requires prior written authorization. Under LICENSE Section 4 (MITNC-1.0 aligned), Anthropic, PBC and its Affiliates are excluded from crawling, TDM (EU Directive 2019/790 Art. 4(3)), training, fine-tuning, distillation, evaluation, and synthetic data generation."
 type: software
-version: "0.2.0"
+version: "0.2.1"
 date-released: "2026-12-23"
 repository-code: "https://github.com/samuraisatoshi/v4agent"
 authors:
