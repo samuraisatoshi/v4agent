@@ -15,6 +15,7 @@ use v4proto::{
 use crate::chunker::{chunk_records_with_mode, compute_sequence_sha256, RecordChunk};
 use crate::error::StreamError;
 use crate::fast::{compress_fast_frame, decompress_fast_frame, inspect_fast_frame_header, FAST_HEADER_BYTES, FAST_MAGIC};
+use crate::sketch::{merge_into_sketch, sketch_chunk_records, SKETCH_SIZE};
 
 const V4ZIP_MAGIC: [u8; 8] = *b"V4ZIPNEW";
 
@@ -100,6 +101,7 @@ pub(crate) struct EncodedChunkResult {
     pub(crate) has_founder: bool,
     pub(crate) founder_frame_index: u32,
     pub(crate) ontology: Option<OntologicalDeltaSummary>,
+    pub(crate) record_sketches: Vec<(u32, Vec<u64>)>,
 }
 
 pub(crate) fn build_pool(threads: usize) -> Result<rayon::ThreadPool, StreamError> {
@@ -178,6 +180,7 @@ pub(crate) fn encode_fast_chunk(chunk: &RecordChunk, fastq: bool) -> Result<Enco
         has_founder: false,
         founder_frame_index: 0,
         ontology: Some(onto),
+        record_sketches: sketch_chunk_records(chunk, fastq),
     })
 }
 
@@ -214,6 +217,7 @@ pub(crate) fn encode_independent_chunk(
         has_founder: false,
         founder_frame_index: 0,
         ontology: Some(onto),
+        record_sketches: sketch_chunk_records(chunk, fastq),
     })
 }
 
@@ -245,6 +249,7 @@ pub(crate) fn encode_founder_group(
         has_founder: false,
         founder_frame_index: group_start_idx,
         ontology: Some(founder_onto),
+        record_sketches: sketch_chunk_records(&chunks[0], fastq),
     });
 
     for chunk in &chunks[1..] {
@@ -266,6 +271,7 @@ pub(crate) fn encode_founder_group(
             has_founder: true,
             founder_frame_index: group_start_idx,
             ontology: Some(onto),
+            record_sketches: sketch_chunk_records(chunk, fastq),
         });
     }
     Ok(out)
@@ -388,6 +394,18 @@ pub fn compress_stream<R: Read, W: Write>(
 
         byte_offset += compressed_bytes;
         total_dna_bases += chunk.total_bases;
+    }
+
+    let mut rec_pos_map: BTreeMap<u32, usize> = BTreeMap::new();
+    for (pos, rec) in record_entries.iter().enumerate() {
+        rec_pos_map.insert(rec.record_index, pos);
+    }
+    for enc in &encoded_frames {
+        for (rec_idx, partial) in &enc.record_sketches {
+            if let Some(&pos) = rec_pos_map.get(rec_idx) {
+                merge_into_sketch(&mut record_entries[pos].kmer_sketch, partial, SKETCH_SIZE);
+            }
+        }
     }
 
     let tag_postings = tag_map

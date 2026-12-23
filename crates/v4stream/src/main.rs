@@ -41,7 +41,10 @@ fn open_output(path: &str) -> Result<Box<dyn Write>, StreamError> {
     if path == "-" {
         Ok(Box::new(io::stdout().lock()))
     } else {
-        Ok(Box::new(BufWriter::new(File::create(path)?)))
+        Ok(Box::new(BufWriter::with_capacity(
+            1024 * 1024,
+            File::create(path)?,
+        )))
     }
 }
 
@@ -293,7 +296,7 @@ fn run_cli() -> Result<(), StreamError> {
             if streaming_mode {
                 let mut tr = TransparentReader::new(reader)?;
                 let mut enc = StreamEncoder::new(opts)?;
-                let mut buf = vec![0u8; 64 * 1024];
+                let mut buf = vec![0u8; 1024 * 1024];
                 loop {
                     let n = tr.read(&mut buf)?;
                     if n == 0 {

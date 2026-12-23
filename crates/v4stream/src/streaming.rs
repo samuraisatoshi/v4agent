@@ -17,7 +17,7 @@ use crate::engine::{
 };
 use crate::error::StreamError;
 use crate::fast::{decompress_fast_frame, inspect_fast_frame_header, FAST_HEADER_BYTES, FAST_MAGIC};
-use crate::sketch::{sketch_sequence, KmerSketcher};
+use crate::sketch::{merge_into_sketch, push_sketch_tail, SKETCH_SIZE};
 
 const V4ZIP_MAGIC: [u8; 8] = *b"V4ZIPNEW";
 
@@ -37,6 +37,9 @@ pub struct StreamEncoder {
     fastq_lines: Vec<Vec<u8>>,
     cur_bytes: Vec<u8>,
     cur_records: Vec<RecordMeta>,
+    cur_fasta_starts: Vec<(u32, usize)>,
+    cur_continuation_prefix: Vec<u8>,
+    active_fasta_tail: Vec<u8>,
     cur_bases: u64,
     cur_fasta_continuation: bool,
     pending_continuation: bool,
@@ -44,7 +47,6 @@ pub struct StreamEncoder {
     cur_first_record_index: u32,
     cur_record_count: u32,
     active_fasta_record_pos: Option<usize>,
-    active_fasta_sketcher: Option<KmerSketcher>,
     next_record_index: u32,
     frame_entries: Vec<FrameEntry>,
     record_entries: Vec<RecordIndexEntry>,
@@ -87,6 +89,9 @@ impl StreamEncoder {
             fastq_lines: Vec::with_capacity(4),
             cur_bytes: Vec::new(),
             cur_records: Vec::new(),
+            cur_fasta_starts: Vec::new(),
+            cur_continuation_prefix: Vec::new(),
+            active_fasta_tail: Vec::with_capacity(32),
             cur_bases: 0,
             cur_fasta_continuation: false,
             pending_continuation: false,
@@ -94,7 +99,6 @@ impl StreamEncoder {
             cur_first_record_index: 0,
             cur_record_count: 0,
             active_fasta_record_pos: None,
-            active_fasta_sketcher: None,
             next_record_index: 0,
             frame_entries: Vec::new(),
             record_entries: Vec::new(),
@@ -209,6 +213,25 @@ impl StreamEncoder {
 
             self.byte_offset += compressed_bytes;
             self.total_dna_bases += chunk.total_bases;
+
+            for (rec_idx, partial) in enc.record_sketches {
+                if let Some(rec) = self.record_entries.get_mut(rec_idx as usize) {
+                    if rec.record_index == rec_idx {
+                        merge_into_sketch(&mut rec.kmer_sketch, &partial, SKETCH_SIZE);
+                        continue;
+                    }
+                }
+                if let Ok(pos) = self
+                    .record_entries
+                    .binary_search_by_key(&rec_idx, |r| r.record_index)
+                {
+                    merge_into_sketch(
+                        &mut self.record_entries[pos].kmer_sketch,
+                        &partial,
+                        SKETCH_SIZE,
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -246,6 +269,8 @@ impl StreamEncoder {
                 total_bases: chunk_bases,
                 fasta_continuation: chunk_cont,
                 first_record_index: chunk_first_rec,
+                fasta_starts: std::mem::take(&mut self.cur_fasta_starts),
+                continuation_sketch_prefix: std::mem::take(&mut self.cur_continuation_prefix),
             },
             record_count: chunk_rec_count,
         });
@@ -259,12 +284,8 @@ impl StreamEncoder {
     fn process_line(&mut self, line: &[u8]) -> Result<(), StreamError> {
         if !self.opts.fastq {
             if line.first() == Some(&b'>') {
-                if let (Some(pos), Some(sk)) = (
-                    self.active_fasta_record_pos.take(),
-                    self.active_fasta_sketcher.take(),
-                ) {
-                    self.record_entries[pos].kmer_sketch = sk.finalize();
-                }
+                self.active_fasta_record_pos = None;
+                self.active_fasta_tail.clear();
                 self.pending_continuation = false;
                 let should_flush = if self.opts.cdc {
                     !self.cur_bytes.is_empty()
@@ -290,6 +311,7 @@ impl StreamEncoder {
                 let header_len = line.len() as u64;
                 self.cur_bytes.extend_from_slice(line);
                 let rec_idx = self.next_record_index;
+                self.cur_fasta_starts.push((rec_idx, offset_in_frame as usize));
                 for (k, v) in &tags {
                     self.tag_map
                         .entry((k.clone(), v.clone()))
@@ -313,7 +335,6 @@ impl StreamEncoder {
                     kmer_sketch: Vec::new(),
                 });
                 self.active_fasta_record_pos = Some(pos);
-                self.active_fasta_sketcher = Some(KmerSketcher::default());
                 self.cur_record_count += 1;
                 self.next_record_index += 1;
             } else {
@@ -322,9 +343,6 @@ impl StreamEncoder {
                         "FASTA stream must begin with '>' header".to_string(),
                     ));
                 };
-                if let Some(sk) = self.active_fasta_sketcher.as_mut() {
-                    sk.update_seq(line_content(line));
-                }
                 if !self.opts.cdc {
                     if !self.cur_bytes.is_empty()
                         && self.cur_bases > 0
@@ -333,12 +351,15 @@ impl StreamEncoder {
                         self.emit_chunk()?;
                         self.cur_fasta_continuation = true;
                         self.cur_first_record_index = self.record_entries[pos].record_index;
+                        self.cur_continuation_prefix = self.active_fasta_tail.clone();
                         self.record_entries[pos].frame_span =
                             self.record_entries[pos].frame_span.saturating_add(1);
                     }
-                    let seq_bases = line_content(line).len() as u64;
+                    let content = line_content(line);
+                    let seq_bases = content.len() as u64;
                     let line_len = line.len() as u64;
                     self.cur_bytes.extend_from_slice(line);
+                    push_sketch_tail(&mut self.active_fasta_tail, content);
                     self.cur_bases += seq_bases;
                     self.record_entries[pos].record_bytes += line_len;
                     self.record_entries[pos].base_count += seq_bases;
@@ -350,6 +371,7 @@ impl StreamEncoder {
                         if self.cur_bytes.is_empty() && self.pending_continuation {
                             self.cur_fasta_continuation = true;
                             self.cur_first_record_index = self.record_entries[pos].record_index;
+                            self.cur_continuation_prefix = self.active_fasta_tail.clone();
                             self.record_entries[pos].frame_span =
                                 self.record_entries[pos].frame_span.saturating_add(1);
                             self.pending_continuation = false;
@@ -363,6 +385,7 @@ impl StreamEncoder {
                             None => {
                                 let seq_bases = rem_content.len() as u64;
                                 self.cur_bytes.extend_from_slice(rem);
+                                push_sketch_tail(&mut self.active_fasta_tail, rem_content);
                                 self.cur_bases += seq_bases;
                                 self.record_entries[pos].record_bytes += rem.len() as u64;
                                 self.record_entries[pos].base_count += seq_bases;
@@ -377,6 +400,7 @@ impl StreamEncoder {
                                 let seg = &rem[..take];
                                 let seg_bases = cut_len as u64;
                                 self.cur_bytes.extend_from_slice(seg);
+                                push_sketch_tail(&mut self.active_fasta_tail, &rem_content[..cut_len]);
                                 self.cur_bases += seg_bases;
                                 self.record_entries[pos].record_bytes += seg.len() as u64;
                                 self.record_entries[pos].base_count += seg_bases;
@@ -457,11 +481,7 @@ impl StreamEncoder {
                     base_count: bases,
                     frame_span: 1,
                     tags,
-                    kmer_sketch: if bases >= 512 {
-                        sketch_sequence(seq_content)
-                    } else {
-                        Vec::new()
-                    },
+                    kmer_sketch: Vec::new(),
                 });
                 self.cur_bases += bases;
                 self.cur_record_count += 1;
@@ -492,17 +512,23 @@ impl StreamEncoder {
         }
         self.hasher.update(data);
         self.total_original_bytes += data.len() as u64;
-        self.line_buf.extend_from_slice(data);
+        let mut buf = std::mem::take(&mut self.line_buf);
+        buf.extend_from_slice(data);
 
         let mut start = 0usize;
-        while let Some(rel) = self.line_buf[start..].iter().position(|&b| b == b'\n') {
+        while let Some(rel) = buf[start..].iter().position(|&b| b == b'\n') {
             let end = start + rel + 1;
-            let line = self.line_buf[start..end].to_vec();
-            self.process_line(&line)?;
+            self.process_line(&buf[start..end])?;
             start = end;
         }
-        if start > 0 {
-            self.line_buf.drain(..start);
+        if start < buf.len() {
+            if start > 0 {
+                buf.drain(..start);
+            }
+            self.line_buf = buf;
+        } else {
+            buf.clear();
+            self.line_buf = buf;
         }
         Ok(())
     }
@@ -526,12 +552,8 @@ impl StreamEncoder {
         if self.opts.fastq && !self.fastq_lines.is_empty() {
             return Err(StreamError::Format("truncated FASTQ record".to_string()));
         }
-        if let (Some(pos), Some(sk)) = (
-            self.active_fasta_record_pos.take(),
-            self.active_fasta_sketcher.take(),
-        ) {
-            self.record_entries[pos].kmer_sketch = sk.finalize();
-        }
+        self.active_fasta_record_pos = None;
+        self.active_fasta_tail.clear();
         self.emit_chunk()?;
         self.flush_pending_batch()?;
 

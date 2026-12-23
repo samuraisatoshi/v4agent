@@ -100,3 +100,70 @@ fn heterozygous_pair_footer_ani_without_reading_dna() {
     let rec_ani = summary.record_diffs[0].estimated_ani_pct.expect("rec ani");
     assert!((99.4..=100.0).contains(&rec_ani));
 }
+
+#[test]
+fn parallel_worker_sketch_matches_sequential_exact() {
+    use v4stream::StreamEncoder;
+
+    let mut s1 = make_seq(40_000, 7);
+    s1[4090..4100].fill(b'N');
+    s1[12_340..12_345].fill(b'n');
+    let mut s2 = make_seq(25_000, 88);
+    s2[8_190..8_195].fill(b'N');
+    let s3 = make_seq(15_000, 123);
+
+    let mut fasta = Vec::new();
+    let seqs = [("r1", s1.as_slice()), ("r2", s2.as_slice()), ("r3", s3.as_slice())];
+    for (name, seq) in &seqs {
+        fasta.extend_from_slice(format!(">{name}\n").as_bytes());
+        for row in seq.chunks(60) {
+            fasta.extend_from_slice(row);
+            fasta.push(b'\n');
+        }
+    }
+
+    let expected: Vec<Vec<u64>> = seqs.iter().map(|(_, s)| sketch_sequence(s)).collect();
+
+    for cdc in [false, true] {
+        let opts = CompressOptions {
+            fastq: false,
+            fast_mode: false,
+            profile: CompressionProfile::StreamOptimized,
+            threads: 4,
+            frame_size_bytes: 4096,
+            keyframe_interval: 1,
+            cdc,
+        };
+        let mut mem_arc = Vec::new();
+        let mem_footer = compress_stream(fasta.as_slice(), &mut mem_arc, &opts).expect("mem");
+        for (i, exp) in expected.iter().enumerate() {
+            assert_eq!(
+                &mem_footer.records[i].kmer_sketch, exp,
+                "mem record {i} mismatch (cdc={cdc})"
+            );
+        }
+
+        let mut enc1 = StreamEncoder::new(CompressOptions {
+            threads: 1,
+            ..opts.clone()
+        })
+        .expect("enc1");
+        let mut s1_arc = Vec::new();
+        for chunk in fasta.chunks(1024) {
+            enc1.push(chunk).expect("push1");
+            s1_arc.extend_from_slice(&enc1.pull());
+        }
+        s1_arc.extend_from_slice(&enc1.finish().expect("fin1"));
+
+        let mut enc4 = StreamEncoder::new(opts).expect("enc4");
+        let mut s4_arc = Vec::new();
+        for chunk in fasta.chunks(777) {
+            enc4.push(chunk).expect("push4");
+            s4_arc.extend_from_slice(&enc4.pull());
+        }
+        s4_arc.extend_from_slice(&enc4.finish().expect("fin4"));
+
+        assert_eq!(s1_arc, s4_arc, "stream -t1 vs -t4 bytes differ (cdc={cdc})");
+        assert_eq!(mem_arc, s4_arc, "mem vs stream bytes differ (cdc={cdc})");
+    }
+}
