@@ -69,6 +69,8 @@ Accepted `preferredFormat` values are `UNSPECIFIED`, `COMPRESSED_V4Z_FRAMES`, `D
 
 We tested `gemini-4-carbon-medium` (`agy` CLI headless) against `v4agent mcp-stdio` on a 24-chromosome pair (`233.9 MB` raw FASTA, deleted before agent execution). All six MCP calls returned `22,129 B` total (`0` raw DNA hits, `18/18` exact parity). After adding complete `inputSchema` helpers and `initialize.instructions`, tool errors dropped from `7` to `0`, LLM turns dropped from `7` to `4`, wall-clock time dropped from `126.17 s` to `90.84 s`, and non-cached tokens dropped from `68,109` to `47,821`. See `docs/benchmark-hg002-assembly-diff.md` for full tables.
 
+For `v0.2.0`, we executed `14` JSON-RPC calls against `v4agent mcp-stdio --archive-dir` over the `18.3 GB` four-genome T2T `HG002` cohort. Total output stayed at `57,328 B` (`> 99.9997%` reduction, `0` raw DNA hits). Path traversal (`v4z://../../etc/passwd`) failed with `ERR_INVALID_PARAMS`. Bounded `frameIndices` (`15.8 ms`) and `regions` (`16.1 ms`) tickets succeeded where whole-chromosome requests triggered `ERR_BUDGET_EXCEEDED`. See `docs/benchmark-v0.2.0-seven-sprints.md` for full tables.
+
 ---
 
 ## 2. Unified HTTP / ConnectRPC Routes (`v4agent serve`)

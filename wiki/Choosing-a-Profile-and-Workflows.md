@@ -79,24 +79,54 @@ A single reference genome approaches the ~2 bits/base entropy floor for DNA. No 
 ./target/release/v4stream slice -i /data/GRCz11.v4z --frames 0,1,2,3 -o chr1_head.fa
 ```
 
+### Compress Large Genomes in Parallel With Bounded Memory
+
+Add `--streaming -t N` to run bounded-window parallel compression with worker-side MinHash sketching:
+
+```sh
+v4stream compress --profile stream-optimized --cdc --streaming --frame-size 256K \
+  --keyframe-interval 1 -t 10 -i hg002v1.1.fasta.gz -o v1.1.v4z
+```
+
+On diploid T2T `HG002 v1.1` (`6.10 GB` raw), `--streaming -t 10` finished in `77.89 s` at `94.5 MiB` peak RSS. On `pat_chr1.fa` (`245 MB`), `--streaming -t 10` ran in `2.78 s` (`54.9 MiB` RSS), `2.94x` faster than `-t 1` and using `6.6x` less RAM than non-streaming `-t 10` (`363.4 MiB` RSS). All three modes produced identical `SHA-256` output.
+
+### Extract Coordinate Intervals or BED Targets Directly
+
+Use `--region` or `--bed` to resolve genomic coordinates via binary search over cumulative footer base counts:
+
+```sh
+v4stream slice -i v1.2.v4z --region chr17_MATERNAL:7668421-7687490 -o tp53.fa
+v4stream slice -i v1.2.v4z --bed loci.bed -o targets.fa
+```
+
+On the `6.10 GB` `HG002 v1.2` archive, extracting `chr17_MATERNAL:7668421-7687490` decoded `1 / 29,158` frame (`77,239 B`) in `0.02 s` (`20.9 MiB` RSS). A linear `gzip` scan took `25.01 s`, so `v4stream slice` was `1,250x` faster with an identical `SHA-256`.
+
 ### Compare Two Assembly Revisions Without Reading Identical Blocks
 
 Add `--cdc` when compressing assemblies you plan to diff across revisions. Content-defined chunking resynchronizes boundaries after insertions and deletions. `v4stream diff` compares line-wrap-invariant `sequence_sha256` frame fingerprints from the footer alone.
 
 ```sh
-v4stream compress --profile stream-optimized --cdc --frame-size 256K --keyframe-interval 1 \
-  -i hg002v1.1.fasta.gz -o hg002v1.1.cdc.v4z
+v4stream compress --profile stream-optimized --cdc --streaming --frame-size 256K --keyframe-interval 1 \
+  -t 10 -i hg002v1.1.fasta.gz -o hg002v1.1.cdc.v4z
 
-v4stream compress --profile stream-optimized --cdc --frame-size 256K --keyframe-interval 1 \
-  -i hg002v1.2.fasta.gz -o hg002v1.2.cdc.v4z
+v4stream compress --profile stream-optimized --cdc --streaming --frame-size 256K --keyframe-interval 1 \
+  -t 10 -i hg002v1.2.fasta.gz -o hg002v1.2.cdc.v4z
 
 v4stream diff -a hg002v1.1.cdc.v4z -b hg002v1.2.cdc.v4z \
-  --extract-divergent-a div_v1.1.fa --extract-divergent-b div_v1.2.fa
+  --emit-edits --paired-prefix out_blocks
 ```
 
-On the diploid T2T `HG002 v1.1` vs `v1.2` pair (`6.10 GB` raw each, `612` fixes), Stage 1 read `0.25%` of each archive in `0.04 s`. Stage 2 skipped `96.74%` of both `.v4z` files and extracted all `607` divergent blocks in `1.49 s`.
+On the diploid T2T `HG002 v1.1` vs `v1.2` pair (`6.10 GB` raw each, `612` fixes), Stage 1 read `0.25%` of each archive in `0.04 s`. Stage 2 skipped `96.74%` of both `.v4z` files. With `--emit-edits --paired-prefix`, bounded dynamic programming solved `550 / 581` divergent blocks in `3.75 s` (`62.5 MiB` RSS) and exported `171 MB` + `171 MB` paired FASTA files for `minimap2` or `nucmer`.
 
-Block-hash skipping does not bypass heterozygous maternal vs paternal haplotypes (`~1` variant per `kb`). For those comparisons, use targeted locus queries instead of global frame diffs.
+Block-hash skipping stays low across heterozygous maternal vs paternal haplotypes (`~1` variant per `kb`). However, footer MinHash sketching (`+0.007%` archive size) pairs `22 / 22` bare GenBank autosomes automatically and estimates `99.82%` ANI in `0.03 s` (`0.25%` footer read) without decoding DNA.
+
+### Compare a Multi-Genome Cohort From Footers Alone
+
+```sh
+v4stream diff-cohort --archives pat.v4z,mat.v4z,v1.1.v4z,v1.2.v4z --json
+```
+
+`diff-cohort` compared all four T2T `HG002` genomes (`18.0 Gbp` raw, `4.17 GB` compressed) in `0.11 s` at `58.5 MiB` peak RSS, reading `0.2546%` of footers.
 
 ### Optional Internal HTTP Range Slicing
 
