@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -8,13 +9,15 @@ use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 use v4agent::{
-    current_unix_ms, ConnectServer, ControlLimits, ControlPlane, DataPlaneService, McpServer,
-    V4AgentDataPlaneClient, V4AgentDataPlaneServer,
+    current_unix_ms, discover_workbenches, format_doctor_text, plan_and_apply_setup, run_doctor,
+    run_setup_tui, ConnectServer, ControlLimits, ControlPlane, DataPlaneService, DoctorOptions,
+    McpServer, SetupOptions, V4AgentDataPlaneClient, V4AgentDataPlaneServer, WorkbenchKind,
 };
 use v4proto::agent::v1::{QueryRequest, SlicePayloadFormat, TagFilter};
 use v4proto::{encode_manifest_protojson, verify_slice_chunk};
 use v4stream::{compress_stream, decompress_stream, CompressOptions, CompressionProfile};
 
+#[cfg(unix)]
 fn peak_rss_mb() -> f64 {
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
@@ -26,6 +29,11 @@ fn peak_rss_mb() -> f64 {
     #[cfg(not(target_os = "macos"))]
     let bytes = (usage.ru_maxrss as f64) * 1024.0;
     bytes / (1024.0 * 1024.0)
+}
+
+#[cfg(not(unix))]
+fn peak_rss_mb() -> f64 {
+    0.0
 }
 
 fn generate_acvc_fasta(target_bytes: usize) -> Vec<u8> {
@@ -315,6 +323,166 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         return ExitCode::SUCCESS;
+    }
+
+    if args.len() >= 2 && (args[1] == "--version" || args[1] == "-V") {
+        println!(
+            "v4agent {} (header={})",
+            env!("CARGO_PKG_VERSION"),
+            v4stream::max_frame_header_bytes()
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    if args.len() >= 2 && (args[1] == "--help" || args[1] == "-h") {
+        println!(
+            "v4agent {}\n\nUsage:\n  v4agent setup [--non-interactive] [--dry-run] [--json] [--archive-dir PATH] [--binary PATH] [--workbench LIST]\n  v4agent doctor [--archive-dir PATH] [--json]\n  v4agent mcp-stdio [--archive-dir PATH]\n  v4agent serve [--bind ADDR] [--archive-dir PATH]\n  v4agent grpc [--bind ADDR]\n  v4agent benchmark [--size-mb N] [--fast-only]\n  v4agent --version",
+            env!("CARGO_PKG_VERSION")
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    if args.len() >= 2 && args[1] == "setup" {
+        let mut non_interactive = false;
+        let mut dry_run = false;
+        let mut json_out = false;
+        let mut archive_dir: Option<PathBuf> = None;
+        let mut binary_path = SetupOptions::default_binary_path();
+        let mut workbenches: Vec<WorkbenchKind> = Vec::new();
+        let mut i = 2usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--non-interactive" => non_interactive = true,
+                "--dry-run" => dry_run = true,
+                "--json" => json_out = true,
+                "--archive-dir" if i + 1 < args.len() => {
+                    archive_dir = Some(PathBuf::from(&args[i + 1]));
+                    i += 1;
+                }
+                "--binary" if i + 1 < args.len() => {
+                    binary_path = PathBuf::from(&args[i + 1]);
+                    i += 1;
+                }
+                "--workbench" if i + 1 < args.len() => {
+                    for part in args[i + 1].split(',') {
+                        match WorkbenchKind::parse(part) {
+                            Some(k) if !workbenches.contains(&k) => workbenches.push(k),
+                            Some(_) => {}
+                            None => {
+                                eprintln!("unknown workbench: {part}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+                other => {
+                    eprintln!("unknown setup flag: {other}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            i += 1;
+        }
+
+        let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        if !non_interactive && !dry_run && !json_out && is_tty {
+            if let Err(err) = run_setup_tui(binary_path, archive_dir) {
+                eprintln!("setup error: {err}");
+                return ExitCode::FAILURE;
+            }
+            return ExitCode::SUCCESS;
+        }
+
+        if workbenches.is_empty() {
+            match discover_workbenches(None) {
+                Ok(found) => {
+                    workbenches = found
+                        .into_iter()
+                        .filter(|w| w.detected || w.already_configured)
+                        .map(|w| w.kind)
+                        .collect();
+                }
+                Err(err) => {
+                    eprintln!("setup error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+
+        let report = match plan_and_apply_setup(&SetupOptions {
+            binary_path,
+            archive_dir,
+            workbenches,
+            dry_run,
+            home_override: None,
+        }) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("setup error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+            );
+        } else {
+            let mode = if report.dry_run { "DRY RUN" } else { "APPLIED" };
+            println!(
+                "v4agent setup [{mode}] {}/{} ({} cores) - {}",
+                report.hardware.os,
+                report.hardware.arch,
+                report.hardware.cpu_cores,
+                report.hardware.accelerator
+            );
+            for ch in &report.changes {
+                let verb = if ch.created { "create" } else { "update" };
+                println!("  [{verb}] {} -> {}", ch.label, ch.config_path.display());
+                if let Some(bak) = &ch.backup_path {
+                    println!("    backup: {}", bak.display());
+                }
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if args.len() >= 2 && args[1] == "doctor" {
+        let mut archive_dir: Option<PathBuf> = None;
+        let mut json_out = false;
+        let mut i = 2usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--archive-dir" if i + 1 < args.len() => {
+                    archive_dir = Some(PathBuf::from(&args[i + 1]));
+                    i += 1;
+                }
+                "--json" => json_out = true,
+                other => {
+                    eprintln!("unknown doctor flag: {other}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            i += 1;
+        }
+        let report = run_doctor(&DoctorOptions {
+            archive_dir,
+            home_override: None,
+        });
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+            );
+        } else {
+            print!("{}", format_doctor_text(&report));
+        }
+        return if report.ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
     }
 
     println!(

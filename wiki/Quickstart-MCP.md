@@ -4,9 +4,31 @@ This guide shows how to compress local genomic archives and connect `v4agent` to
 
 ---
 
-## 1. Build the Local Binaries
+## 1. Install Prebuilt Binaries (Recommended)
 
-Build the workspace once in release mode. Ensure `zstd` and the sibling [`v4zip`](https://github.com/michelyamagishi/v4zip) repository are available (set `V4ZIP_SRC_DIR` if `v4zip` lives outside the parent directory). While `v4zip` PR #3 remains open, checkout `feat/v3.2-ontological-gpu` in the sibling `v4zip` clone (`git -C ../v4zip checkout feat/v3.2-ontological-gpu`).
+Install `v4agent` and `v4stream` through the Homebrew tap on macOS or Linux:
+
+```sh
+brew tap samuraisatoshi/tap
+brew trust samuraisatoshi/tap
+brew install v4agent
+```
+
+Or run the SHA-256 verified binary installer:
+
+- **macOS / Linux:** `scripts/install.sh` (from the repository or release).
+- **Windows (PowerShell):** `scripts/install.ps1`.
+
+Run the interactive TUI setup wizard to detect hardware, pick your archive directory, configure workbenches, and verify MCP health:
+
+```sh
+v4agent setup
+v4agent doctor --archive-dir /data/genomes
+```
+
+### Build From Source (Optional)
+
+Ensure the sibling [`v4zip`](https://github.com/michelyamagishi/v4zip) repository is available (set `V4ZIP_SRC_DIR` if it lives outside the parent directory). `v4zip-sys` links static vendored `zstd-sys` automatically. While `v4zip` PR #3 remains open, checkout `feat/v3.2-ontological-gpu` in the sibling clone (`git -C ../v4zip checkout feat/v3.2-ontological-gpu`).
 
 ```sh
 cargo build --release --workspace
@@ -15,7 +37,7 @@ cargo build --release --workspace
 This creates two primary executables:
 
 - `target/release/v4stream` — standalone streaming compressor, indexer, and slicer.
-- `target/release/v4agent` — Stage-1 MCP/ACP control plane and Stage-2 gRPC/ConnectRPC server.
+- `target/release/v4agent` — Stage-1 MCP/ACP control plane, Stage-2 gRPC/ConnectRPC server, `setup` TUI, and `doctor` diagnostics.
 
 ---
 

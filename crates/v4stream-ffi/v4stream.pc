@@ -5,7 +5,7 @@ includedir=${prefix}/include
 
 Name: libv4stream
 Description: Standalone C99 streaming biological compression and random-access library
-Version: 0.2.0
+Version: 0.2.1
 URL: https://github.com/samuraisatoshi/v4agent
 Libs: -L${libdir} -lv4stream
 Cflags: -I${includedir}

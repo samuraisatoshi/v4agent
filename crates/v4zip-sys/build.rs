@@ -9,7 +9,8 @@ fn locate_v4zip_dir() -> PathBuf {
             panic!("failed to resolve V4ZIP_SRC_DIR {}: {}", p.display(), e);
         });
     }
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR missing"));
+    let manifest_dir =
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR missing"));
     let default_dir = manifest_dir.join("../../../v4zip");
     default_dir.canonicalize().unwrap_or_else(|e| {
         panic!(
@@ -21,12 +22,20 @@ fn locate_v4zip_dir() -> PathBuf {
 }
 
 fn pkg_config_query(flag: &str) -> Option<PathBuf> {
-    let output = Command::new("pkg-config").arg(flag).arg("libzstd").output().ok()?;
+    let output = Command::new("pkg-config")
+        .arg(flag)
+        .arg("libzstd")
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let prefix = if flag.starts_with("--cflags") { "-I" } else { "-L" };
+    let prefix = if flag.starts_with("--cflags") {
+        "-I"
+    } else {
+        "-L"
+    };
     for token in stdout.split_whitespace() {
         if let Some(rest) = token.strip_prefix(prefix) {
             let p = PathBuf::from(rest);
@@ -38,7 +47,19 @@ fn pkg_config_query(flag: &str) -> Option<PathBuf> {
     None
 }
 
-fn locate_zstd_paths() -> (PathBuf, PathBuf) {
+fn locate_dep_zstd_include() -> Option<PathBuf> {
+    let raw = env::var("DEP_ZSTD_INCLUDE").ok()?;
+    raw.split(';')
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .find(|p| p.join("zstd.h").exists())
+}
+
+fn locate_zstd_paths() -> (PathBuf, Option<PathBuf>) {
+    if let Some(dep_inc) = locate_dep_zstd_include() {
+        return (dep_inc, None);
+    }
+
     let inc = env::var("ZSTD_INCLUDE_DIR")
         .ok()
         .map(PathBuf::from)
@@ -75,7 +96,7 @@ fn locate_zstd_paths() -> (PathBuf, PathBuf) {
         })
         .expect("could not locate libzstd directory; set ZSTD_LIB_DIR or install libzstd");
 
-    (inc, lib)
+    (inc, Some(lib))
 }
 
 fn main() {
@@ -87,7 +108,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ZSTD_LIB_DIR");
     println!("cargo:rerun-if-changed=cpp/v4zip_ffi.h");
     println!("cargo:rerun-if-changed=cpp/v4zip_ffi.cpp");
-    println!("cargo:rerun-if-changed={}", v4zip_dir.join("CMakeLists.txt").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        v4zip_dir.join("CMakeLists.txt").display()
+    );
 
     let cpp_sources = [
         "src/dna.cpp",
@@ -109,6 +133,7 @@ fn main() {
     let include_dir = v4zip_dir.join("include");
     let src_dir = v4zip_dir.join("src");
     let is_macos = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
+    let is_msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
 
     let mut core = cc::Build::new();
     core.cpp(true)
@@ -119,6 +144,12 @@ fn main() {
         .include(&zstd_include_dir)
         .define("V4ZIP_VERSION", "\"3.2.0\"")
         .warnings(false);
+
+    if is_msvc {
+        core.flag("/EHsc");
+        core.define("NOMINMAX", None);
+        core.define("_CRT_SECURE_NO_WARNINGS", None);
+    }
 
     if is_macos {
         core.define("V4ZIP_HAS_METAL", "1");
@@ -150,6 +181,8 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=Foundation");
     }
 
-    println!("cargo:rustc-link-search=native={}", zstd_lib_dir.display());
-    println!("cargo:rustc-link-lib=zstd");
+    if let Some(lib_dir) = zstd_lib_dir {
+        println!("cargo:rustc-link-search=native={}", lib_dir.display());
+        println!("cargo:rustc-link-lib=zstd");
+    }
 }
