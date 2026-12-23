@@ -8,6 +8,8 @@ This wiki explains how researchers operate large local genomic archives with AI 
 
 > **Core Principle:** The LLM reasons over indexed metadata. The binary engine streams only the requested DNA.
 
+Start with [Practical Use Cases](https://github.com/samuraisatoshi/v4agent/wiki/Practical-Use-Cases) for short MCP workflows, input/output diagrams, and automation scripts.
+
 <p align="center">
   <img src="https://raw.githubusercontent.com/samuraisatoshi/v4agent/main/docs/assets/v4agent-v0.2.1-playful-demo.gif" alt="v4agent and v4stream v0.2.1 playful walkthrough" width="100%">
 </p>
@@ -62,6 +64,7 @@ All primary workflows assume your `.v4z` archives stay on local storage: interna
 | Page | Purpose |
 | :--- | :--- |
 | [Home](https://github.com/samuraisatoshi/v4agent/wiki/Home) | Overview of the two-stage concept and local-first architecture. |
+| [Practical Use Cases](https://github.com/samuraisatoshi/v4agent/wiki/Practical-Use-Cases) | Short practical workflows, MCP agent prompts, input/output diagrams, and automation scripts. |
 | [Why It Matters](https://github.com/samuraisatoshi/v4agent/wiki/Why-It-Matters) | Token savings, direct compressed search, streaming memory scaling, and communication efficiency. |
 | [Quickstart MCP](https://github.com/samuraisatoshi/v4agent/wiki/Quickstart-MCP) | Setup guide for Claude Desktop, Claude Code CLI, Antigravity, Cursor, and end-to-end usage. |
 | [Workbench Integrations](https://github.com/samuraisatoshi/v4agent/wiki/Workbench-Integrations) | Scientist-friendly MCP and ACP setup for Claude, OpenAI Codex, OpenCode, Antigravity (Desktop & `agy` CLI), Cursor, and xAI Grok. |
