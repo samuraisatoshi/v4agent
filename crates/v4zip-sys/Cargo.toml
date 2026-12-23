@@ -8,5 +8,8 @@ repository.workspace = true
 links = "v4zip"
 build = "build.rs"
 
+[dependencies]
+zstd-sys = { version = "2", default-features = false }
+
 [build-dependencies]
 cc = "1"

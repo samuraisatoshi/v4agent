@@ -76,11 +76,30 @@ flowchart TD
 
 ---
 
+## Installation and Interactive Setup
+
+Install prebuilt binaries with Homebrew on macOS and Linux (no Rust, CMake, or `protoc` required):
+
+```bash
+brew tap samuraisatoshi/tap
+brew trust samuraisatoshi/tap
+brew install v4agent
+v4agent setup
+```
+
+Or download a verified release archive with `scripts/install.sh` (macOS/Linux) or `scripts/install.ps1` (Windows). Run `v4agent doctor` to verify binary health, hardware acceleration, archive folders, and the local MCP handshake.
+
+See [docs/release-v0.2.1-portability-and-setup.md](docs/release-v0.2.1-portability-and-setup.md) for cross-platform build and packaging details.
+
+---
+
 ## Quick CLI Commands
 
 Run standalone streaming compression, seekable footer inspection, and unified HTTP gateway serving directly from Cargo binaries:
 
 ```bash
+v4agent setup
+v4agent doctor --archive-dir /data/genomes
 v4stream compress --profile stream-optimized --cdc --streaming -t 4 -i reads.fa -o reads.v4z
 v4stream decompress -i reads.v4z -o restored.fa
 v4stream inspect -i reads.v4z
@@ -141,7 +160,7 @@ If you use `v4agent` or `v4stream` in academic projects or derivative research, 
 @software{chagas2026v4agent,
   author  = {Chagas, J{\'u}lio F{\'a}bio de O.},
   title   = {v4agent and v4stream: Streaming Biological Compression and Agent Gateway Platform},
-  version = {0.2.0},
+  version = {0.2.1},
   year    = {2026},
   url     = {https://github.com/samuraisatoshi/v4agent},
   note    = {Built on the v4zip Klein four-group ontological codec}

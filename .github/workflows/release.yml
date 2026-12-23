@@ -1,0 +1,210 @@
+name: v4agent-release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            ext: tar.gz
+            bin_ext: ""
+            lib_name: libv4stream.dylib
+            static_lib: libv4stream.a
+          - os: macos-14
+            target: x86_64-apple-darwin
+            ext: tar.gz
+            bin_ext: ""
+            lib_name: libv4stream.dylib
+            static_lib: libv4stream.a
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+            bin_ext: ""
+            lib_name: libv4stream.so
+            static_lib: libv4stream.a
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            ext: tar.gz
+            bin_ext: ""
+            lib_name: libv4stream.so
+            static_lib: libv4stream.a
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: zip
+            bin_ext: ".exe"
+            lib_name: v4stream.dll
+            static_lib: v4stream.lib
+
+    steps:
+      - name: Checkout v4agent
+        uses: actions/checkout@v4
+        with:
+          path: v4agent
+
+      - name: Checkout upstream v4zip codec
+        uses: actions/checkout@v4
+        with:
+          repository: michelyamagishi/v4zip
+          path: v4zip
+
+      - name: Select v4zip 3.2 dual-profile branch when PR #3 is not yet on main
+        shell: bash
+        run: |
+          if [ ! -f "${{ github.workspace }}/v4zip/include/v4zip/ontology/decoded_founder_store.hpp" ]; then
+            git -C "${{ github.workspace }}/v4zip" fetch origin feat/v3.2-ontological-gpu --depth=1
+            git -C "${{ github.workspace }}/v4zip" checkout FETCH_HEAD
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config protobuf-compiler
+
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        run: brew install protobuf cmake
+
+      - name: Install Windows build dependencies
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install -y protoc cmake
+          echo "V4ZIP_SRC_DIR=${{ github.workspace }}\v4zip" >> $env:GITHUB_ENV
+
+      - name: Set V4ZIP_SRC_DIR (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          echo "V4ZIP_SRC_DIR=${{ github.workspace }}/v4zip" >> "$GITHUB_ENV"
+          if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
+            echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build release binaries and C99 library
+        working-directory: v4agent
+        shell: bash
+        run: |
+          cargo build --release --workspace --target "${{ matrix.target }}"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            codesign --force --sign - "target/${{ matrix.target }}/release/v4agent"
+            codesign --force --sign - "target/${{ matrix.target }}/release/v4stream"
+          fi
+
+      - name: Package release archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          STAGE="dist/v4agent-${TAG}-${{ matrix.target }}"
+          mkdir -p "${STAGE}/include" "${STAGE}/lib"
+          cp "v4agent/target/${{ matrix.target }}/release/v4agent" "${STAGE}/"
+          cp "v4agent/target/${{ matrix.target }}/release/v4stream" "${STAGE}/"
+          cp "v4agent/target/${{ matrix.target }}/release/${{ matrix.lib_name }}" "${STAGE}/lib/"
+          cp "v4agent/target/${{ matrix.target }}/release/${{ matrix.static_lib }}" "${STAGE}/lib/"
+          cp "v4agent/crates/v4stream-ffi/include/v4stream.h" "${STAGE}/include/"
+          cp "v4agent/crates/v4stream-ffi/v4stream.pc" "${STAGE}/"
+          cp "v4agent/LICENSE" "v4agent/NOTICE" "${STAGE}/"
+          tar -C "${STAGE}" -czf "v4agent-${TAG}-${{ matrix.target }}.tar.gz" .
+
+      - name: Package release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag || github.ref_name }}"
+          $stage = "dist/v4agent-$tag-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "$stage/include", "$stage/lib" | Out-Null
+          Copy-Item "v4agent/target/${{ matrix.target }}/release/v4agent.exe" "$stage/"
+          Copy-Item "v4agent/target/${{ matrix.target }}/release/v4stream.exe" "$stage/"
+          Copy-Item "v4agent/target/${{ matrix.target }}/release/${{ matrix.lib_name }}" "$stage/lib/"
+          Copy-Item "v4agent/target/${{ matrix.target }}/release/${{ matrix.static_lib }}" "$stage/lib/"
+          Copy-Item "v4agent/crates/v4stream-ffi/include/v4stream.h" "$stage/include/"
+          Copy-Item "v4agent/crates/v4stream-ffi/v4stream.pc" "$stage/"
+          Copy-Item "v4agent/LICENSE", "v4agent/NOTICE" "$stage/"
+          Compress-Archive -Path "$stage/*" -DestinationPath "v4agent-$tag-${{ matrix.target }}.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: v4agent-*.${{ matrix.ext }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout v4agent
+        uses: actions/checkout@v4
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Compute SHA256SUMS and render Homebrew formula
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          cd artifacts
+          sha256sum v4agent-*.tar.gz v4agent-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cd ..
+          python3 scripts/render_homebrew_formula.py \
+            --version "${TAG}" \
+            --checksums artifacts/SHA256SUMS.txt \
+            --output artifacts/v4agent.rb
+          ruby -c artifacts/v4agent.rb
+
+      - name: Publish artifacts to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release upload "${TAG}" artifacts/v4agent-*.tar.gz artifacts/v4agent-*.zip artifacts/SHA256SUMS.txt --clobber \
+            || gh release create "${TAG}" artifacts/v4agent-*.tar.gz artifacts/v4agent-*.zip artifacts/SHA256SUMS.txt --title "v4agent ${TAG}" --generate-notes
+
+      - name: Open Homebrew tap PR when token is configured
+        if: ${{ env.HOMEBREW_TAP_TOKEN != '' }}
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/samuraisatoshi/homebrew-tap.git" tap
+          cd tap
+          BRANCH="bump-v4agent-${TAG}"
+          git checkout -B "${BRANCH}"
+          cp ../artifacts/v4agent.rb Formula/v4agent.rb
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/v4agent.rb
+          git commit -m "v4agent ${TAG}"
+          git push --force-with-lease origin "${BRANCH}"
+          GH_TOKEN="${HOMEBREW_TAP_TOKEN}" gh pr create \
+            --base main \
+            --head "${BRANCH}" \
+            --title "v4agent ${TAG}" \
+            --body "Automated Homebrew formula update for v4agent ${TAG}."
