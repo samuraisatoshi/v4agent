@@ -22,13 +22,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             ext: tar.gz
             bin_ext: ""
             lib_name: libv4stream.dylib
             static_lib: libv4stream.a
-          - os: macos-14
+          - os: macos-15
             target: x86_64-apple-darwin
             ext: tar.gz
             bin_ext: ""
@@ -86,7 +86,9 @@ jobs:
 
       - name: Install macOS build dependencies
         if: runner.os == 'macOS'
-        run: brew install protobuf cmake
+        run: |
+          command -v protoc >/dev/null || brew install protobuf
+          command -v cmake >/dev/null || brew install cmake
 
       - name: Install Windows build dependencies
         if: runner.os == 'Windows'
@@ -188,11 +190,14 @@ jobs:
             || gh release create "${TAG}" artifacts/v4agent-*.tar.gz artifacts/v4agent-*.zip artifacts/SHA256SUMS.txt --title "v4agent ${TAG}" --generate-notes
 
       - name: Open Homebrew tap PR when token is configured
-        if: ${{ env.HOMEBREW_TAP_TOKEN != '' }}
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN is not configured; skipping automated tap PR."
+            exit 0
+          fi
           git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/samuraisatoshi/homebrew-tap.git" tap
           cd tap
           BRANCH="bump-v4agent-${TAG}"
