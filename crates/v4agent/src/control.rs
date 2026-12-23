@@ -1,16 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use v4proto::agent::v1::{
-    ByteRange, QueryRequest, RecordHit, SliceManifest, SlicePayloadFormat, SliceTicket, TagFilter,
+    ByteRange, QueryRequest, RecordHit, RegionQuery, SliceManifest, SlicePayloadFormat, SliceTicket,
+    TagFilter,
 };
 use v4proto::container::v1::{FrameKind, OntologicalDeltaSummary, SequenceFormat, V4FooterIndex};
 use v4proto::{canonicalize_manifest, canonicalize_ticket, encode_manifest_protojson};
 use v4stream::{
-    diff_archives, DiffOptions, FileRangeSource, HttpRangeSource, IndexedArchive,
-    RecordDiffEntry, StreamError,
+    diff_archives, diff_cohort_footers, resolve_region_frames, summarize_divergent_edits,
+    ArchiveEditSummary, ByteRangeSource, CohortDiffSummary, DiffOptions, EditSummaryOptions,
+    FileRangeSource, GenomicRegion, HttpRangeSource, IndexedArchive, RecordDiffEntry, StreamError,
 };
 
 use crate::error::{AgentError, AgentErrorCode};
@@ -21,6 +25,7 @@ pub struct ControlLimits {
     pub max_decoded_bytes: u64,
     pub max_response_bytes: usize,
     pub ticket_ttl_ms: u64,
+    pub archive_roots: Vec<PathBuf>,
 }
 
 impl Default for ControlLimits {
@@ -30,6 +35,58 @@ impl Default for ControlLimits {
             max_decoded_bytes: 64 * 1024 * 1024,
             max_response_bytes: 512 * 1024,
             ticket_ttl_ms: 300_000,
+            archive_roots: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveCatalogEntry {
+    pub uri: String,
+    pub path: String,
+    pub file_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveCatalogReport {
+    pub roots: Vec<String>,
+    pub count: usize,
+    pub archives: Vec<ArchiveCatalogEntry>,
+}
+
+fn collect_v4z_files(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<ArchiveCatalogEntry>,
+) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect_v4z_files(root, &path, depth + 1, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("v4z") {
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push(ArchiveCatalogEntry {
+                uri: format!("v4z://{rel}"),
+                path: path.to_string_lossy().into_owned(),
+                file_bytes: meta.len(),
+            });
         }
     }
 }
@@ -102,6 +159,7 @@ pub struct ArchiveDiffReport {
     pub total_records_a: usize,
     pub total_records_b: usize,
     pub matched_records: usize,
+    pub content_matched_records: usize,
     pub identical_records: usize,
     pub changed_records: usize,
     pub only_in_a_records: usize,
@@ -128,6 +186,10 @@ pub struct ArchiveDiffReport {
     pub divergent_frame_indices_b: Vec<u32>,
     pub stage2_required_frame_indices_a: Vec<u32>,
     pub stage2_required_frame_indices_b: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sketch_jaccard: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_ani_pct: Option<f64>,
     pub truncated_record_diffs: bool,
     pub record_diffs: Vec<RecordDiffEntry>,
 }
@@ -255,6 +317,21 @@ pub fn compute_ticket_digest(ticket: &SliceTicket) -> Vec<u8> {
     hasher.update(canonical.estimated_decoded_bytes.to_le_bytes());
     hasher.update(canonical.issued_at_unix_ms.to_le_bytes());
     hasher.update(canonical.expires_at_unix_ms.to_le_bytes());
+    if !canonical.target_frame_indices.is_empty() {
+        hasher.update(b"|frames|");
+        for &idx in &canonical.target_frame_indices {
+            hasher.update(idx.to_le_bytes());
+        }
+    }
+    if !canonical.regions.is_empty() {
+        hasher.update(b"|regions|");
+        for r in &canonical.regions {
+            hasher.update(r.accession.as_bytes());
+            hasher.update(b":");
+            hasher.update(r.start_base.to_le_bytes());
+            hasher.update(r.end_base.to_le_bytes());
+        }
+    }
     hasher.finalize().to_vec()
 }
 
@@ -555,6 +632,7 @@ impl ControlPlane {
             total_records_a: summary.total_records_a,
             total_records_b: summary.total_records_b,
             matched_records: summary.matched_records,
+            content_matched_records: summary.content_matched_records,
             identical_records: summary.identical_records,
             changed_records: summary.changed_records,
             only_in_a_records: summary.only_in_a_records,
@@ -581,6 +659,8 @@ impl ControlPlane {
             divergent_frame_indices_b: summary.divergent_frame_indices_b,
             stage2_required_frame_indices_a: summary.stage2_required_frame_indices_a,
             stage2_required_frame_indices_b: summary.stage2_required_frame_indices_b,
+            sketch_jaccard: summary.sketch_jaccard,
+            estimated_ani_pct: summary.estimated_ani_pct,
             truncated_record_diffs: summary.truncated_record_diffs,
             record_diffs: summary.record_diffs,
         };
@@ -590,13 +670,204 @@ impl ControlPlane {
         Ok(report)
     }
 
+    pub fn summarize_divergent_edits(
+        &self,
+        archive_a: &str,
+        archive_b: &str,
+        strict_bytes: bool,
+        max_blocks: Option<usize>,
+        max_events_per_block: Option<usize>,
+    ) -> Result<ArchiveEditSummary, AgentError> {
+        let resolved_a = resolve_archive_path(archive_a)?;
+        let resolved_b = resolve_archive_path(archive_b)?;
+        let opts = EditSummaryOptions {
+            strict_bytes,
+            max_blocks: Some(max_blocks.unwrap_or(64)),
+            max_events_per_block: max_events_per_block.unwrap_or(64),
+        };
+        let is_http_a = resolved_a.starts_with("http://") || resolved_a.starts_with("https://");
+        let is_http_b = resolved_b.starts_with("http://") || resolved_b.starts_with("https://");
+        let summary = match (is_http_a, is_http_b) {
+            (false, false) => {
+                let aa = IndexedArchive::open(
+                    FileRangeSource::open(&resolved_a).map_err(|e| map_open_error(e, archive_a))?,
+                )
+                .map_err(|e| map_open_error(e, archive_a))?;
+                let ab = IndexedArchive::open(
+                    FileRangeSource::open(&resolved_b).map_err(|e| map_open_error(e, archive_b))?,
+                )
+                .map_err(|e| map_open_error(e, archive_b))?;
+                summarize_divergent_edits(&aa, &ab, &opts)
+            }
+            (true, true) => {
+                let aa = IndexedArchive::open(
+                    HttpRangeSource::connect(&resolved_a)
+                        .map_err(|e| map_open_error(e, archive_a))?,
+                )
+                .map_err(|e| map_open_error(e, archive_a))?;
+                let ab = IndexedArchive::open(
+                    HttpRangeSource::connect(&resolved_b)
+                        .map_err(|e| map_open_error(e, archive_b))?,
+                )
+                .map_err(|e| map_open_error(e, archive_b))?;
+                summarize_divergent_edits(&aa, &ab, &opts)
+            }
+            (true, false) => {
+                let aa = IndexedArchive::open(
+                    HttpRangeSource::connect(&resolved_a)
+                        .map_err(|e| map_open_error(e, archive_a))?,
+                )
+                .map_err(|e| map_open_error(e, archive_a))?;
+                let ab = IndexedArchive::open(
+                    FileRangeSource::open(&resolved_b).map_err(|e| map_open_error(e, archive_b))?,
+                )
+                .map_err(|e| map_open_error(e, archive_b))?;
+                summarize_divergent_edits(&aa, &ab, &opts)
+            }
+            (false, true) => {
+                let aa = IndexedArchive::open(
+                    FileRangeSource::open(&resolved_a).map_err(|e| map_open_error(e, archive_a))?,
+                )
+                .map_err(|e| map_open_error(e, archive_a))?;
+                let ab = IndexedArchive::open(
+                    HttpRangeSource::connect(&resolved_b)
+                        .map_err(|e| map_open_error(e, archive_b))?,
+                )
+                .map_err(|e| map_open_error(e, archive_b))?;
+                summarize_divergent_edits(&aa, &ab, &opts)
+            }
+        }
+        .map_err(|e| AgentError::new(AgentErrorCode::ErrInvalidParams, e.to_string()))?;
+
+        let total_decoded = summary.decoded_bytes_a.saturating_add(summary.decoded_bytes_b);
+        if total_decoded > self.limits.max_decoded_bytes {
+            return Err(AgentError::new(
+                AgentErrorCode::ErrBudgetExceeded,
+                format!(
+                    "decoded divergent bytes {} exceed max_decoded_bytes {}",
+                    total_decoded, self.limits.max_decoded_bytes
+                ),
+            ));
+        }
+        let encoded = serde_json::to_string(&summary)
+            .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))?;
+        self.enforce_response_limit(&encoded)?;
+        Ok(summary)
+    }
+
+    pub fn list_archives(&self) -> Result<ArchiveCatalogReport, AgentError> {
+        let mut archives = Vec::new();
+        let mut roots = Vec::with_capacity(self.limits.archive_roots.len());
+        for root in &self.limits.archive_roots {
+            roots.push(root.to_string_lossy().into_owned());
+            if root.is_dir() {
+                collect_v4z_files(root, root, 0, &mut archives);
+            }
+        }
+        let report = ArchiveCatalogReport {
+            roots,
+            count: archives.len(),
+            archives,
+        };
+        let encoded = serde_json::to_string(&report)
+            .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))?;
+        self.enforce_response_limit(&encoded)?;
+        Ok(report)
+    }
+
+    pub fn resolve_resource_uri(&self, uri: &str) -> Result<PathBuf, AgentError> {
+        let rel = uri.strip_prefix("v4z://").ok_or_else(|| {
+            AgentError::new(
+                AgentErrorCode::ErrInvalidParams,
+                format!("unsupported resource URI scheme: {uri}"),
+            )
+        })?;
+        if rel.is_empty() || rel.contains("..") || rel.starts_with('/') || rel.starts_with('\\') {
+            return Err(AgentError::new(
+                AgentErrorCode::ErrInvalidParams,
+                format!("invalid resource URI path: {uri}"),
+            ));
+        }
+        if self.limits.archive_roots.is_empty() {
+            return Err(AgentError::new(
+                AgentErrorCode::ErrArchiveNotFound,
+                "no archive directories configured",
+            ));
+        }
+        for root in &self.limits.archive_roots {
+            let Ok(canon_root) = fs::canonicalize(root) else {
+                continue;
+            };
+            let candidate = canon_root.join(rel);
+            let Ok(canon_cand) = fs::canonicalize(&candidate) else {
+                continue;
+            };
+            if !canon_cand.starts_with(&canon_root) {
+                return Err(AgentError::new(
+                    AgentErrorCode::ErrInvalidParams,
+                    "resource path escapes configured archive root",
+                ));
+            }
+            if canon_cand.is_file() {
+                return Ok(canon_cand);
+            }
+        }
+        Err(AgentError::new(
+            AgentErrorCode::ErrArchiveNotFound,
+            format!("resource archive not found: {uri}"),
+        ))
+    }
+
+    pub fn diff_cohort(
+        &self,
+        archives: &[String],
+        strict_bytes: bool,
+    ) -> Result<CohortDiffSummary, AgentError> {
+        if archives.len() < 2 {
+            return Err(AgentError::new(
+                AgentErrorCode::ErrInvalidParams,
+                "diff_cohort requires at least 2 archives",
+            ));
+        }
+        let mut opened = Vec::with_capacity(archives.len());
+        for uri in archives {
+            let resolved = resolve_archive_path(uri)?;
+            let (footer, total_len, footer_io) =
+                if resolved.starts_with("http://") || resolved.starts_with("https://") {
+                    let src = HttpRangeSource::connect(&resolved)
+                        .map_err(|e| map_open_error(e, uri))?;
+                    let a = IndexedArchive::open(src).map_err(|e| map_open_error(e, uri))?;
+                    let t = a.source().total_len().map_err(|e| map_open_error(e, uri))?;
+                    let f_io = t.saturating_sub(a.trailer().footer_offset);
+                    (a.footer().clone(), t, f_io)
+                } else {
+                    let src = FileRangeSource::open(&resolved)
+                        .map_err(|e| map_open_error(e, uri))?;
+                    let a = IndexedArchive::open(src).map_err(|e| map_open_error(e, uri))?;
+                    let t = a.source().total_len().map_err(|e| map_open_error(e, uri))?;
+                    let f_io = t.saturating_sub(a.trailer().footer_offset);
+                    (a.footer().clone(), t, f_io)
+                };
+            opened.push((uri.clone(), footer, total_len, footer_io));
+        }
+        let refs: Vec<(&str, &V4FooterIndex, u64, u64)> = opened
+            .iter()
+            .map(|(u, f, t, fio)| (u.as_str(), f, *t, *fio))
+            .collect();
+        let summary = diff_cohort_footers(&refs, strict_bytes)
+            .map_err(|e| AgentError::new(AgentErrorCode::ErrInvalidParams, e.to_string()))?;
+        let encoded = serde_json::to_string(&summary)
+            .map_err(|e| AgentError::new(AgentErrorCode::ErrInternal, e.to_string()))?;
+        self.enforce_response_limit(&encoded)?;
+        Ok(summary)
+    }
+
     pub fn issue_slice_ticket(
         &self,
         req: &QueryRequest,
         now_ms: u64,
     ) -> Result<SliceManifest, AgentError> {
         let footer = load_footer(&req.archive_uri)?;
-        let indices = Self::filter_record_indices(&footer, &req.accessions, &req.tag_filters);
 
         let rec_budget = if req.max_records == 0 {
             self.limits.max_records
@@ -610,66 +881,205 @@ impl ControlPlane {
         };
 
         let mut selected_indices = Vec::new();
+        let mut target_frame_indices = Vec::new();
+        let mut ticket_regions: Vec<RegionQuery> = Vec::new();
         let mut hits = Vec::new();
         let mut estimated_decoded_bytes = 0u64;
         let mut truncated_by_budget = false;
         let mut required_frames: BTreeMap<u32, bool> = BTreeMap::new();
 
-        for rec_idx in indices {
-            let Ok(rpos) = footer
-                .records
-                .binary_search_by_key(&rec_idx, |r| r.record_index)
-            else {
-                continue;
-            };
-            let rec = &footer.records[rpos];
-            if selected_indices.len() >= rec_budget as usize
-                || estimated_decoded_bytes.saturating_add(rec.record_bytes) > byte_budget
-            {
-                if selected_indices.is_empty() {
-                    return Err(AgentError::new(
-                        AgentErrorCode::ErrBudgetExceeded,
-                        format!(
-                            "matched record {} ({} bytes) exceeds decoded budget {}",
-                            rec.record_index, rec.record_bytes, byte_budget
-                        ),
-                    ));
+        if !req.regions.is_empty() {
+            let mut seen_records = BTreeSet::new();
+            for rq in &req.regions {
+                let gr = GenomicRegion {
+                    accession: rq.accession.clone(),
+                    start_base: rq.start_base,
+                    end_base: rq.end_base,
+                };
+                let resolved = resolve_region_frames(&footer, &gr).map_err(|e| {
+                    AgentError::new(AgentErrorCode::ErrInvalidParams, e.to_string())
+                })?;
+                let slice_bytes = (resolved.end_base - resolved.start_base + 1)
+                    .saturating_add(resolved.accession.len() as u64 + 64);
+                if ticket_regions.len() >= rec_budget as usize
+                    || estimated_decoded_bytes.saturating_add(slice_bytes) > byte_budget
+                {
+                    if ticket_regions.is_empty() {
+                        return Err(AgentError::new(
+                            AgentErrorCode::ErrBudgetExceeded,
+                            format!(
+                                "region {}:{}-{} ({} bytes) exceeds decoded budget {}",
+                                resolved.accession,
+                                resolved.start_base,
+                                resolved.end_base,
+                                slice_bytes,
+                                byte_budget
+                            ),
+                        ));
+                    }
+                    truncated_by_budget = true;
+                    break;
                 }
-                truncated_by_budget = true;
-                break;
-            }
-
-            let frame_opt = footer
-                .frames
-                .binary_search_by_key(&rec.first_frame_index, |f| f.frame_index)
-                .ok()
-                .map(|p| &footer.frames[p]);
-            let requires_founder = frame_opt.map(|f| f.has_founder).unwrap_or(false);
-            let founder_frame_index = frame_opt.map(|f| f.founder_frame_index).unwrap_or(0);
-
-            for delta in 0..rec.frame_span.max(1) {
-                let f_idx = rec.first_frame_index + delta;
-                required_frames.entry(f_idx).or_insert(false);
-                if let Ok(fpos) = footer.frames.binary_search_by_key(&f_idx, |f| f.frame_index) {
-                    let f = &footer.frames[fpos];
-                    if f.has_founder {
-                        required_frames.insert(f.founder_frame_index, true);
+                for &f_idx in &resolved.frame_indices {
+                    required_frames.entry(f_idx).or_insert(false);
+                }
+                for &f_idx in &resolved.founder_frame_indices {
+                    required_frames.insert(f_idx, true);
+                }
+                ticket_regions.push(RegionQuery {
+                    accession: resolved.accession.clone(),
+                    start_base: resolved.start_base,
+                    end_base: resolved.end_base,
+                });
+                estimated_decoded_bytes = estimated_decoded_bytes.saturating_add(slice_bytes);
+                if seen_records.insert(resolved.record_index) {
+                    if let Ok(rpos) = footer
+                        .records
+                        .binary_search_by_key(&resolved.record_index, |r| r.record_index)
+                    {
+                        let rec = &footer.records[rpos];
+                        let frame_opt = footer
+                            .frames
+                            .binary_search_by_key(&rec.first_frame_index, |f| f.frame_index)
+                            .ok()
+                            .map(|p| &footer.frames[p]);
+                        hits.push(RecordHit {
+                            record_index: rec.record_index,
+                            accession: rec.accession.clone(),
+                            header: rec.header.clone(),
+                            base_count: resolved.end_base - resolved.start_base + 1,
+                            record_bytes: slice_bytes,
+                            frame_index: resolved.frame_indices.first().copied().unwrap_or(0),
+                            requires_founder: frame_opt.map(|f| f.has_founder).unwrap_or(false),
+                            founder_frame_index: frame_opt
+                                .map(|f| f.founder_frame_index)
+                                .unwrap_or(0),
+                        });
                     }
                 }
             }
+        } else if !req.frame_indices.is_empty() {
+            let mut requested = req.frame_indices.clone();
+            requested.sort_unstable();
+            requested.dedup();
+            for f_idx in requested {
+                let fpos = footer
+                    .frames
+                    .binary_search_by_key(&f_idx, |f| f.frame_index)
+                    .map_err(|_| {
+                        AgentError::new(
+                            AgentErrorCode::ErrInvalidParams,
+                            format!("frame index not found: {f_idx}"),
+                        )
+                    })?;
+                let f = &footer.frames[fpos];
+                if estimated_decoded_bytes.saturating_add(f.original_bytes) > byte_budget {
+                    if target_frame_indices.is_empty() {
+                        return Err(AgentError::new(
+                            AgentErrorCode::ErrBudgetExceeded,
+                            format!(
+                                "frame {} ({} bytes) exceeds decoded budget {}",
+                                f.frame_index, f.original_bytes, byte_budget
+                            ),
+                        ));
+                    }
+                    truncated_by_budget = true;
+                    break;
+                }
+                required_frames.entry(f.frame_index).or_insert(false);
+                if f.has_founder {
+                    required_frames.insert(f.founder_frame_index, true);
+                }
+                target_frame_indices.push(f.frame_index);
+                estimated_decoded_bytes = estimated_decoded_bytes.saturating_add(f.original_bytes);
+            }
+            let selected_set: BTreeSet<u32> = target_frame_indices.iter().copied().collect();
+            for rec in &footer.records {
+                if hits.len() >= rec_budget as usize {
+                    break;
+                }
+                let start = rec.first_frame_index;
+                let end = start.saturating_add(rec.frame_span.max(1));
+                let overlaps = selected_set.range(start..end).next().is_some();
+                if overlaps {
+                    let frame_opt = footer
+                        .frames
+                        .binary_search_by_key(&rec.first_frame_index, |f| f.frame_index)
+                        .ok()
+                        .map(|p| &footer.frames[p]);
+                    hits.push(RecordHit {
+                        record_index: rec.record_index,
+                        accession: rec.accession.clone(),
+                        header: rec.header.clone(),
+                        base_count: rec.base_count,
+                        record_bytes: rec.record_bytes,
+                        frame_index: rec.first_frame_index,
+                        requires_founder: frame_opt.map(|f| f.has_founder).unwrap_or(false),
+                        founder_frame_index: frame_opt
+                            .map(|f| f.founder_frame_index)
+                            .unwrap_or(0),
+                    });
+                }
+            }
+        } else {
+            let indices = Self::filter_record_indices(&footer, &req.accessions, &req.tag_filters);
+            for rec_idx in indices {
+                let Ok(rpos) = footer
+                    .records
+                    .binary_search_by_key(&rec_idx, |r| r.record_index)
+                else {
+                    continue;
+                };
+                let rec = &footer.records[rpos];
+                if selected_indices.len() >= rec_budget as usize
+                    || estimated_decoded_bytes.saturating_add(rec.record_bytes) > byte_budget
+                {
+                    if selected_indices.is_empty() {
+                        return Err(AgentError::new(
+                            AgentErrorCode::ErrBudgetExceeded,
+                            format!(
+                                "matched record {} ({} bytes) exceeds decoded budget {}",
+                                rec.record_index, rec.record_bytes, byte_budget
+                            ),
+                        ));
+                    }
+                    truncated_by_budget = true;
+                    break;
+                }
 
-            selected_indices.push(rec.record_index);
-            estimated_decoded_bytes += rec.record_bytes;
-            hits.push(RecordHit {
-                record_index: rec.record_index,
-                accession: rec.accession.clone(),
-                header: rec.header.clone(),
-                base_count: rec.base_count,
-                record_bytes: rec.record_bytes,
-                frame_index: rec.first_frame_index,
-                requires_founder,
-                founder_frame_index,
-            });
+                let frame_opt = footer
+                    .frames
+                    .binary_search_by_key(&rec.first_frame_index, |f| f.frame_index)
+                    .ok()
+                    .map(|p| &footer.frames[p]);
+                let requires_founder = frame_opt.map(|f| f.has_founder).unwrap_or(false);
+                let founder_frame_index = frame_opt.map(|f| f.founder_frame_index).unwrap_or(0);
+
+                for delta in 0..rec.frame_span.max(1) {
+                    let f_idx = rec.first_frame_index + delta;
+                    required_frames.entry(f_idx).or_insert(false);
+                    if let Ok(fpos) = footer.frames.binary_search_by_key(&f_idx, |f| f.frame_index)
+                    {
+                        let f = &footer.frames[fpos];
+                        if f.has_founder {
+                            required_frames.insert(f.founder_frame_index, true);
+                        }
+                    }
+                }
+
+                selected_indices.push(rec.record_index);
+                estimated_decoded_bytes += rec.record_bytes;
+                hits.push(RecordHit {
+                    record_index: rec.record_index,
+                    accession: rec.accession.clone(),
+                    header: rec.header.clone(),
+                    base_count: rec.base_count,
+                    record_bytes: rec.record_bytes,
+                    frame_index: rec.first_frame_index,
+                    requires_founder,
+                    founder_frame_index,
+                });
+            }
         }
 
         let mut frame_ranges = Vec::with_capacity(required_frames.len());
@@ -709,6 +1119,8 @@ impl ControlPlane {
             estimated_decoded_bytes,
             issued_at_unix_ms: now_ms,
             expires_at_unix_ms: now_ms.saturating_add(self.limits.ticket_ttl_ms),
+            target_frame_indices,
+            regions: ticket_regions,
         };
         let digest = compute_ticket_digest(&ticket);
         ticket.ticket_id = format!("v4t-{}", &hex_encode(&digest)[..16]);

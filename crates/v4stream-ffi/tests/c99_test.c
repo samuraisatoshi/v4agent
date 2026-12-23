@@ -117,14 +117,14 @@ static void test_fastq_fast_and_errors(void) {
 }
 
 static void test_incremental_chunked_streaming(void) {
-    char* fasta = (char*)malloc(16384);
+    char* fasta = (char*)malloc(32768);
     assert(fasta != NULL);
     size_t fasta_len = 0;
-    for (int i = 0; i < 20; ++i) {
+    for (int i = 0; i < 60; ++i) {
         const char* gene = (i % 3 == 0) ? "TP53" : "BRCA1";
         int n = snprintf(
             fasta + fasta_len,
-            16384 - fasta_len,
+            32768 - fasta_len,
             ">INC_REC_%03d [gene=%s]\n"
             "ACGTACGTACGTTTGCAACCGGTTAAACCCGGGTTTACGTACGTACGTACGTACGTACGTACGT\n"
             "TTTTCCCCAAAAGGGGTTTTCCCCAAAAGGGGACGTACGTACGTACGTACGTACGTACGTACGT\n"
@@ -147,7 +147,7 @@ static void test_incremental_chunked_streaming(void) {
     v4stream_enc_t* enc = NULL;
     assert(v4stream_encoder_new(&opts, &enc) == V4STREAM_OK);
 
-    size_t arch_cap = fasta_len + 8192;
+    size_t arch_cap = fasta_len + 262144;
     uint8_t* arch_buf = (uint8_t*)malloc(arch_cap);
     assert(arch_buf != NULL);
     size_t arch_len = 0;
@@ -216,7 +216,7 @@ static void test_incremental_chunked_streaming(void) {
     uint32_t hits[32] = {0};
     size_t hit_count = 0;
     assert(v4stream_index_query_gene(idx, "TP53", hits, 32, &hit_count) == V4STREAM_OK);
-    assert(hit_count == 7);
+    assert(hit_count == 20);
     v4stream_index_free(idx);
 
     free(dec_buf);

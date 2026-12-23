@@ -5,9 +5,9 @@ use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tonic::Code;
-use v4proto::agent::v1::{QueryRequest, SlicePayloadFormat, SliceTicket, TagFilter};
+use v4proto::agent::v1::{QueryRequest, RegionQuery, SlicePayloadFormat, SliceTicket, TagFilter};
 use v4proto::encode_manifest_protojson;
-use v4stream::{FileRangeSource, HttpRangeSource};
+use v4stream::{FileRangeSource, GenomicRegion, HttpRangeSource};
 
 use crate::acp::AcpRouter;
 use crate::control::{current_unix_ms, resolve_archive_path, validate_ticket, ControlPlane};
@@ -67,10 +67,29 @@ struct DiffArchivesInput {
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
+struct SummarizeEditsInput {
+    archive_a: String,
+    archive_b: String,
+    strict_bytes: bool,
+    max_blocks: Option<usize>,
+    max_events_per_block: Option<usize>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct DiffCohortInput {
+    archives: Vec<String>,
+    strict_bytes: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
 struct IssueSliceTicketInput {
     archive_uri: String,
     accessions: Vec<String>,
     tag_filters: Vec<TagFilterInput>,
+    frame_indices: Vec<u32>,
+    regions: Vec<String>,
     max_records: u32,
     max_decoded_bytes: u64,
     preferred_format: i32,
@@ -348,6 +367,63 @@ impl ConnectServer {
                     Err(err) => write_agent_error(&mut socket, err).await,
                 }
             }
+            "/v4proto.agent.v1.ControlPlane/SummarizeDivergentEdits" => {
+                let input: SummarizeEditsInput = match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return write_json_error(
+                            &mut socket,
+                            400,
+                            "invalid_argument",
+                            &e.to_string(),
+                        )
+                        .await;
+                    }
+                };
+                match self.control.summarize_divergent_edits(
+                    &input.archive_a,
+                    &input.archive_b,
+                    input.strict_bytes,
+                    input.max_blocks,
+                    input.max_events_per_block,
+                ) {
+                    Ok(report) => {
+                        let json = serde_json::to_string(&report).unwrap_or_default();
+                        write_http_response(&mut socket, 200, "application/json", json.as_bytes())
+                            .await
+                    }
+                    Err(err) => write_agent_error(&mut socket, err).await,
+                }
+            }
+            "/v4proto.agent.v1.ControlPlane/ListArchives" => match self.control.list_archives() {
+                Ok(report) => {
+                    let json = serde_json::to_string(&report).unwrap_or_default();
+                    write_http_response(&mut socket, 200, "application/json", json.as_bytes()).await
+                }
+                Err(err) => write_agent_error(&mut socket, err).await,
+            },
+            "/v4proto.agent.v1.ControlPlane/DiffCohort" => {
+                let input: DiffCohortInput = match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return write_json_error(
+                            &mut socket,
+                            400,
+                            "invalid_argument",
+                            &e.to_string(),
+                        )
+                        .await;
+                    }
+                };
+                match self.control.diff_cohort(&input.archives, input.strict_bytes) {
+                    Ok(report) => {
+                        let json = serde_json::to_string(&report).unwrap_or_default();
+                        write_http_response(&mut socket, 200, "application/json", json.as_bytes())
+                            .await
+                    }
+                    Err(err) => write_agent_error(&mut socket, err).await,
+                }
+            }
             "/v4proto.agent.v1.ControlPlane/IssueSliceTicket" => {
                 let input: IssueSliceTicketInput = match serde_json::from_slice(&body) {
                     Ok(v) => v,
@@ -361,6 +437,25 @@ impl ConnectServer {
                         .await;
                     }
                 };
+                let mut regions = Vec::with_capacity(input.regions.len());
+                for spec in &input.regions {
+                    match GenomicRegion::parse(spec) {
+                        Ok(gr) => regions.push(RegionQuery {
+                            accession: gr.accession,
+                            start_base: gr.start_base,
+                            end_base: gr.end_base,
+                        }),
+                        Err(e) => {
+                            return write_json_error(
+                                &mut socket,
+                                400,
+                                "invalid_argument",
+                                &e.to_string(),
+                            )
+                            .await;
+                        }
+                    }
+                }
                 let req = QueryRequest {
                     archive_uri: input.archive_uri,
                     accessions: input.accessions,
@@ -380,6 +475,8 @@ impl ConnectServer {
                         input.preferred_format
                     },
                     include_ontology_diff: input.include_ontology_diff,
+                    frame_indices: input.frame_indices,
+                    regions,
                 };
                 match self.control.issue_slice_ticket(&req, current_unix_ms()) {
                     Ok(manifest) => match encode_manifest_protojson(&manifest) {

@@ -81,13 +81,16 @@ flowchart TD
 Run standalone streaming compression, seekable footer inspection, and unified HTTP gateway serving directly from Cargo binaries:
 
 ```bash
-v4stream compress --profile stream-optimized --cdc -i reads.fa -o reads.v4z
+v4stream compress --profile stream-optimized --cdc --streaming -t 4 -i reads.fa -o reads.v4z
 v4stream decompress -i reads.v4z -o restored.fa
 v4stream inspect -i reads.v4z
 v4stream slice -i reads.v4z --tag gene=TP53 -o tp53.fa
-v4stream diff -a assembly_v1.v4z -b assembly_v2.v4z
-v4agent serve --bind 127.0.0.1:8080
-v4agent mcp-stdio
+v4stream slice -i reads.v4z --region chr17:1000-2500 -o locus.fa
+v4stream slice -i reads.v4z --bed targets.bed -o targets.fa
+v4stream diff -a assembly_v1.v4z -b assembly_v2.v4z --emit-edits --paired-prefix out_blocks
+v4stream diff-cohort --archives a.v4z,b.v4z,c.v4z --json
+v4agent serve --bind 127.0.0.1:8080 --archive-dir /data/genomes
+v4agent mcp-stdio --archive-dir /data/genomes
 v4agent grpc --bind 127.0.0.1:50051
 v4agent benchmark --size-mb 32
 ```
@@ -106,8 +109,14 @@ v4agent benchmark --size-mb 32
 | Live MCP agent (`gemini-4-carbon-medium`) | `18/18` parity | `0` tool errors, `0` raw DNA |
 | Live MCP payload vs `233.9 MB` raw FASTA | `22.1 KiB` | `> 99.99%` reduction |
 | `SPOCK` unbounded induction proofs | `PASS` | `spec/*.spock` (`z3`) |
+| `HG002` paternal vs maternal bare GenBank pairing | `22/22` autosomes (`0.03 s`) | `99.82%` footer ANI |
+| `HG002 v1.2` `--region` (`TP53` on `6.10 GB`) | `0.02 s` (`1` frame) | `1,250x` faster than `gzip` |
+| `HG002 v1.1` vs `v1.2` `--emit-edits` summary | `550/581` blocks (`3.75 s`) | `62.5 MiB` RSS + `171 MB` paired FASTA |
+| `4`-genome cohort diff (`18.0 Gbp`, `4.17 GB` `.v4z`) | `0.11 s` (`0.25%` read) | `58.5 MiB` RSS |
+| Parallel `--streaming -t 10` (`6.10 GB` diploid) | `77.89 s` (`94.5 MiB` RSS) | `2.94x` vs `-t 1`, `6.6x` less RAM |
+| Live `v0.2.0` MCP (`14` calls on `18.3 GB` cohort) | `57.3 KB` (`0` raw DNA) | `> 99.9997%` payload reduction |
 
-See [docs/benchmark-real-1.5gb-and-antithesis.md](docs/benchmark-real-1.5gb-and-antithesis.md) for the `GRCz11` benchmark report and [docs/benchmark-hg002-assembly-diff.md](docs/benchmark-hg002-assembly-diff.md) for the `HG002` assembly diff and CDC report.
+See [docs/benchmark-real-1.5gb-and-antithesis.md](docs/benchmark-real-1.5gb-and-antithesis.md) for the `GRCz11` benchmark report, [docs/benchmark-hg002-assembly-diff.md](docs/benchmark-hg002-assembly-diff.md) for the `v0.1.1` `HG002` diff report, and [docs/benchmark-v0.2.0-seven-sprints.md](docs/benchmark-v0.2.0-seven-sprints.md) for the `v0.2.0` seven-sprint real `HG002` comparative benchmark.
 
 ---
 
@@ -132,7 +141,7 @@ If you use `v4agent` or `v4stream` in academic projects or derivative research, 
 @software{chagas2026v4agent,
   author  = {Chagas, J{\'u}lio F{\'a}bio de O.},
   title   = {v4agent and v4stream: Streaming Biological Compression and Agent Gateway Platform},
-  version = {0.1.1},
+  version = {0.2.0},
   year    = {2026},
   url     = {https://github.com/samuraisatoshi/v4agent},
   note    = {Built on the v4zip Klein four-group ontological codec}

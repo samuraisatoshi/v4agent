@@ -16,6 +16,12 @@ message TagFilter {
   string value = 2;
 }
 
+message RegionQuery {
+  string accession = 1;
+  uint64 start_base = 2;
+  uint64 end_base = 3;
+}
+
 message QueryRequest {
   string archive_uri = 1;
   repeated string accessions = 2;
@@ -24,6 +30,8 @@ message QueryRequest {
   uint64 max_decoded_bytes = 5;
   SlicePayloadFormat preferred_format = 6;
   bool include_ontology_diff = 7;
+  repeated uint32 frame_indices = 8;
+  repeated RegionQuery regions = 9;
 }
 
 message ByteRange {
@@ -56,6 +64,8 @@ message SliceTicket {
   uint64 estimated_decoded_bytes = 9;
   uint64 issued_at_unix_ms = 10;
   uint64 expires_at_unix_ms = 11;
+  repeated uint32 target_frame_indices = 12;
+  repeated RegionQuery regions = 13;
 }
 
 message SliceManifest {

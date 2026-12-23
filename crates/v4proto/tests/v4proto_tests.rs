@@ -91,6 +91,7 @@ fn sample_footer() -> V4FooterIndex {
                 base_count: 1024,
                 mate_pair_group: 0,
                 mate_role: 0,
+                kmer_sketch: Vec::new(),
             },
             RecordIndexEntry {
                 record_index: 1,
@@ -103,6 +104,7 @@ fn sample_footer() -> V4FooterIndex {
                 base_count: 1024,
                 mate_pair_group: 0,
                 mate_role: 0,
+                kmer_sketch: Vec::new(),
             },
         ],
         tag_postings: vec![
@@ -283,6 +285,8 @@ fn stage1_manifest_and_stage2_chunk_deterministic_serialization() {
             estimated_decoded_bytes: 2264,
             issued_at_unix_ms: 1_700_000_000_000,
             expires_at_unix_ms: 1_700_000_300_000,
+            target_frame_indices: Vec::new(),
+            regions: Vec::new(),
         }),
     };
 

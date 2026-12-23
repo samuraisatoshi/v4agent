@@ -19,6 +19,14 @@ pub fn canonicalize_footer(footer: &mut V4FooterIndex) {
 pub fn canonicalize_ticket(ticket: &mut SliceTicket) {
     ticket.record_indices.sort_unstable();
     ticket.record_indices.dedup();
+    ticket.target_frame_indices.sort_unstable();
+    ticket.target_frame_indices.dedup();
+    ticket.regions.sort_by(|a, b| {
+        a.accession
+            .cmp(&b.accession)
+            .then_with(|| a.start_base.cmp(&b.start_base))
+            .then_with(|| a.end_base.cmp(&b.end_base))
+    });
     ticket.frame_ranges.sort_by(|a, b| {
         a.offset
             .cmp(&b.offset)
