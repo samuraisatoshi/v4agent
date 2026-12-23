@@ -1,0 +1,47 @@
+class V4agent < Formula
+  desc "Streaming biological compression (v4stream) and two-stage MCP/ACP genome gateway (v4agent)"
+  homepage "https://github.com/samuraisatoshi/v4agent"
+  version "{{VERSION}}"
+  license :cannot_represent
+
+  on_macos do
+    if Hardware::CPU.arm?
+      url "https://github.com/samuraisatoshi/v4agent/releases/download/v{{VERSION}}/v4agent-v{{VERSION}}-aarch64-apple-darwin.tar.gz"
+      sha256 "{{SHA256_DARWIN_ARM64}}"
+    else
+      url "https://github.com/samuraisatoshi/v4agent/releases/download/v{{VERSION}}/v4agent-v{{VERSION}}-x86_64-apple-darwin.tar.gz"
+      sha256 "{{SHA256_DARWIN_X64}}"
+    end
+  end
+
+  on_linux do
+    if Hardware::CPU.arm?
+      url "https://github.com/samuraisatoshi/v4agent/releases/download/v{{VERSION}}/v4agent-v{{VERSION}}-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "{{SHA256_LINUX_ARM64}}"
+    else
+      url "https://github.com/samuraisatoshi/v4agent/releases/download/v{{VERSION}}/v4agent-v{{VERSION}}-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "{{SHA256_LINUX_X64}}"
+    end
+  end
+
+  def install
+    bin.install "v4agent", "v4stream"
+    include.install "include/v4stream.h" if File.exist?("include/v4stream.h")
+    prefix.install "LICENSE", "NOTICE" if File.exist?("LICENSE")
+  end
+
+  def caveats
+    <<~EOS
+      Run the interactive setup wizard to configure local AI workbenches:
+        v4agent setup
+
+      Verify installation and MCP handshake health:
+        v4agent doctor
+    EOS
+  end
+
+  test do
+    assert_match "v4agent {{VERSION}}", shell_output("#{bin}/v4agent --version")
+    assert_match '"ok": true', shell_output("#{bin}/v4agent doctor --json")
+  end
+end
