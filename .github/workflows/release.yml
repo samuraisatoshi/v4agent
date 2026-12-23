@@ -22,7 +22,7 @@ permissions:
 jobs:
   build:
     name: build (${{ matrix.target }})
-    if: ${{ !inputs.windows_only || matrix.target == 'x86_64-pc-windows-msvc' }}
+    if: ${{ !inputs.windows_only }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -172,6 +172,79 @@ jobs:
         with:
           name: release-${{ matrix.target }}
           path: v4agent-*.${{ matrix.ext }}
+
+  build-windows:
+    name: build-windows (x86_64-pc-windows-msvc)
+    if: ${{ inputs.windows_only }}
+    runs-on: windows-latest
+    steps:
+      - name: Checkout v4agent
+        uses: actions/checkout@v4
+        with:
+          path: v4agent
+
+      - name: Checkout upstream v4zip codec
+        uses: actions/checkout@v4
+        with:
+          repository: michelyamagishi/v4zip
+          path: v4zip
+
+      - name: Select v4zip 3.2 dual-profile branch when PR #3 is not yet on main
+        shell: bash
+        run: |
+          if [ ! -f "${{ github.workspace }}/v4zip/include/v4zip/ontology/decoded_founder_store.hpp" ]; then
+            git -C "${{ github.workspace }}/v4zip" fetch origin feat/v3.2-ontological-gpu --depth=1
+            git -C "${{ github.workspace }}/v4zip" checkout FETCH_HEAD
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install Windows build dependencies
+        shell: pwsh
+        run: |
+          choco install -y protoc cmake
+          echo "V4ZIP_SRC_DIR=${{ github.workspace }}\v4zip" >> $env:GITHUB_ENV
+
+      - name: Build release binaries and C99 library
+        working-directory: v4agent
+        shell: bash
+        run: cargo build --release --workspace --target x86_64-pc-windows-msvc
+
+      - name: Smoke test Windows release binary
+        shell: pwsh
+        run: |
+          $exe = "v4agent\target\x86_64-pc-windows-msvc\release\v4agent.exe"
+          & $exe --version
+          $doc = & $exe doctor --json | Out-String
+          Write-Host $doc
+          $parsed = $doc | ConvertFrom-Json
+          if (-not $parsed.ok) {
+            throw "v4agent doctor failed on Windows"
+          }
+
+      - name: Package release archive (Windows)
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag || github.ref_name }}"
+          $stage = "dist/v4agent-$tag-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Force -Path "$stage/include", "$stage/lib" | Out-Null
+          Copy-Item "v4agent/target/x86_64-pc-windows-msvc/release/v4agent.exe" "$stage/"
+          Copy-Item "v4agent/target/x86_64-pc-windows-msvc/release/v4stream.exe" "$stage/"
+          Copy-Item "v4agent/target/x86_64-pc-windows-msvc/release/v4stream.dll" "$stage/lib/"
+          Copy-Item "v4agent/target/x86_64-pc-windows-msvc/release/v4stream.lib" "$stage/lib/"
+          Copy-Item "v4agent/crates/v4stream-ffi/include/v4stream.h" "$stage/include/"
+          Copy-Item "v4agent/crates/v4stream-ffi/v4stream.pc" "$stage/"
+          Copy-Item "v4agent/LICENSE", "v4agent/NOTICE" "$stage/"
+          Compress-Archive -Path "$stage/*" -DestinationPath "v4agent-$tag-x86_64-pc-windows-msvc.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-x86_64-pc-windows-msvc
+          path: v4agent-*.zip
 
   publish:
     needs: build
