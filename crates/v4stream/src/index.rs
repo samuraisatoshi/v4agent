@@ -4,13 +4,17 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use v4proto::container::v1::{FrameEntry, FrameKind, RecordIndexEntry, V4FooterIndex};
+use v4proto::container::v1::{FrameEntry, FrameKind, RecordIndexEntry, SequenceFormat, V4FooterIndex};
 use v4proto::{
     decode_footer_from_slice, validate_one_hop_keyframes, FooterTrailer, FOOTER_TRAILER_BYTES,
 };
 
 use crate::error::StreamError;
 use crate::fast::decompress_fast_frame;
+use crate::region::{
+    extract_fasta_subsequence, extract_fastq_subsequence, resolve_region_frames, GenomicRegion,
+    ResolvedRegionFrames,
+};
 
 const MAX_CACHED_DECODED_FOUNDERS: usize = 32;
 
@@ -319,6 +323,74 @@ impl<S: ByteRangeSource> IndexedArchive<S> {
             out.extend_from_slice(&assembled);
         }
 
+        Ok(out)
+    }
+
+    pub fn resolve_region(
+        &self,
+        region: &GenomicRegion,
+    ) -> Result<ResolvedRegionFrames, StreamError> {
+        resolve_region_frames(&self.footer, region)
+    }
+
+    pub fn extract_region(&self, region: &GenomicRegion) -> Result<Vec<u8>, StreamError> {
+        let resolved = resolve_region_frames(&self.footer, region)?;
+        let rec = self.find_record(resolved.record_index)?;
+        let mut raw_founders: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        let mut payloads = Vec::with_capacity(resolved.frame_indices.len());
+        for &f_idx in &resolved.frame_indices {
+            let data = self.decode_frame_with_founder_cache(f_idx, &mut raw_founders)?;
+            payloads.push((f_idx, data));
+        }
+        if self.footer.sequence_format == SequenceFormat::Fastq as i32 {
+            let Some((_, first_data)) = payloads.first() else {
+                return Err(StreamError::Format("no frames selected for FASTQ region".to_string()));
+            };
+            extract_fastq_subsequence(first_data, rec, resolved.start_base, resolved.end_base)
+        } else {
+            extract_fasta_subsequence(
+                &payloads,
+                rec,
+                resolved.first_selected_frame_base_offset,
+                resolved.start_base,
+                resolved.end_base,
+            )
+        }
+    }
+
+    pub fn extract_regions(&self, regions: &[GenomicRegion]) -> Result<Vec<u8>, StreamError> {
+        let mut raw_founders: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        let mut decoded_cache: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        let mut out = Vec::new();
+        for region in regions {
+            let resolved = resolve_region_frames(&self.footer, region)?;
+            let rec = self.find_record(resolved.record_index)?;
+            let mut payloads = Vec::with_capacity(resolved.frame_indices.len());
+            for &f_idx in &resolved.frame_indices {
+                if !decoded_cache.contains_key(&f_idx) {
+                    let data = self.decode_frame_with_founder_cache(f_idx, &mut raw_founders)?;
+                    decoded_cache.insert(f_idx, data);
+                }
+                payloads.push((f_idx, decoded_cache.get(&f_idx).unwrap().clone()));
+            }
+            let sliced = if self.footer.sequence_format == SequenceFormat::Fastq as i32 {
+                let Some((_, first_data)) = payloads.first() else {
+                    return Err(StreamError::Format(
+                        "no frames selected for FASTQ region".to_string(),
+                    ));
+                };
+                extract_fastq_subsequence(first_data, rec, resolved.start_base, resolved.end_base)?
+            } else {
+                extract_fasta_subsequence(
+                    &payloads,
+                    rec,
+                    resolved.first_selected_frame_base_offset,
+                    resolved.start_base,
+                    resolved.end_base,
+                )?
+            };
+            out.extend_from_slice(&sliced);
+        }
         Ok(out)
     }
 }

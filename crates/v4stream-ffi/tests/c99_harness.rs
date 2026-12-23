@@ -12,22 +12,18 @@ fn pure_c99_end_to_end_test() {
     let c_src = manifest_dir.join("tests/c99_test.c");
 
     let target_dir = workspace_root.join("target/debug");
-    let lib_dylib = target_dir.join("libv4stream.dylib");
-    let lib_so = target_dir.join("libv4stream.so");
-    if !lib_dylib.exists() && !lib_so.exists() {
-        let build = Command::new("cargo")
-            .arg("build")
-            .arg("-p")
-            .arg("v4stream-ffi")
-            .current_dir(&workspace_root)
-            .output()
-            .expect("cargo build -p v4stream-ffi");
-        assert!(
-            build.status.success(),
-            "cargo build -p v4stream-ffi failed: {}",
-            String::from_utf8_lossy(&build.stderr)
-        );
-    }
+    let build = Command::new("cargo")
+        .arg("build")
+        .arg("-p")
+        .arg("v4stream-ffi")
+        .current_dir(&workspace_root)
+        .output()
+        .expect("cargo build -p v4stream-ffi");
+    assert!(
+        build.status.success(),
+        "cargo build -p v4stream-ffi failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
 
     let out_bin = std::env::temp_dir().join(format!("v4stream_c99_test_{}", std::process::id()));
     let rpath_arg = format!("-Wl,-rpath,{}", target_dir.display());
