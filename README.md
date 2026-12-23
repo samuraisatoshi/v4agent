@@ -110,7 +110,7 @@ v4agent benchmark --size-mb 32
 | Live MCP payload vs `233.9 MB` raw FASTA | `22.1 KiB` | `> 99.99%` reduction |
 | `SPOCK` unbounded induction proofs | `PASS` | `spec/*.spock` (`z3`) |
 
-See [docs/benchmark-real-1.5gb-and-antithesis.md](docs/benchmark-real-1.5gb-and-antithesis.md) for the `GRCz11` benchmark report and [docs/benchmark-hg002-assembly-diff.md](docs/benchmark-hg002-assembly-diff.md) for the `HG002` assembly diff and CDC report.
+See [docs/benchmark-real-1.5gb-and-antithesis.md](docs/benchmark-real-1.5gb-and-antithesis.md) for the `GRCz11` benchmark report, [docs/benchmark-hg002-assembly-diff.md](docs/benchmark-hg002-assembly-diff.md) for the `v0.1.1` `HG002` diff report, and [docs/benchmark-v0.2.0-seven-sprints.md](docs/benchmark-v0.2.0-seven-sprints.md) for the `v0.2.0` seven-sprint real `HG002` comparative benchmark.
 
 ---
 
