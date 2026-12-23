@@ -27,7 +27,7 @@ This report documents empirical measurements for all seven new capabilities on r
 | `SP-V4A-09` Bare GenBank pairing (`pat` vs `mat`) | `0` matched records (`0%`) | `22 / 22` autosomes matched (`100%`) in `0.03 s` (`0.25%` footer read) | Exact autosome pairing and sex/mtDNA isolation |
 | `SP-V4A-10` `--emit-edits` & `--paired-prefix` | Manual external diff required | `550 / 581` blocks solved by DP (`3.75 s`, `62.5 MiB` RSS) + `171 MB` paired FASTA | Direct variant summary and aligner handoff |
 | `SP-V4A-11` `diff-cohort` + MCP resources/prompts | Pairwise manual paths only | `4` genomes (`18.0 Gbp`) compared in `0.11 s` (`0.25%` footer read), traversal blocked | Single-pass multi-genome triage |
-| `SP-V4A-12` Parallel `--streaming -t 10` (`245 MB` chr1) | `9.36 s` single-threaded (`20.3 MiB` RSS) | `3.82 s` (`58.7 MiB` RSS) vs `354.3 MiB` non-streaming, identical SHA-256 | `2.45x` speedup, `6.0x` less RAM |
+| `SP-V4A-12` Parallel `--streaming -t 10` (`245 MB` chr1) | `9.36 s` single-threaded (`20.3 MiB` RSS) | `2.78 s` (`54.9 MiB` RSS) vs `363.4 MiB` non-streaming, identical SHA-256 | `2.94x` vs `-t 1`, `6.6x` less RAM |
 
 ---
 
@@ -42,15 +42,25 @@ This report documents empirical measurements for all seven new capabilities on r
 | `HG002 v1.1` (`v1.1.v4z`) | `1,769,801,343` | `1,376,122,859` | `1,376,219,303` | `+96,444 B` (`+0.007%`) | `106.41` | `101.2` |
 | `HG002 v1.2` (`v1.2.v4z`) | `1,769,811,265` | `1,376,123,022` | `1,376,219,466` | `+96,444 B` (`+0.007%`) | `105.75` | `103.0` |
 
-Note: Single-threaded `gzip` decompression and inline `KmerSketcher` execution on `.gz` inputs raised diploid wall time from `60.84–62.88 s` (`v0.1.1`) to `105.75–106.41 s` (`v0.2.0`), while peak RSS stayed bounded near `103 MiB`.
+Note: Moving `KmerSketcher` into parallel Rayon workers, adding a `256`-byte lookup table and threshold fast-reject, and removing per-line heap allocations in `StreamEncoder::push()` cut `.gz` streaming encode times by `27–35%` with zero byte changes.
 
-### Controlled Ablation on `pat_chr1.fa` (`245 MB` Uncompressed)
+### Parallel Worker Sketching Optimization (`89e45bc`)
+
+| Dataset / Mode | Inline Sketch (s) | Parallel Worker Sketch (s) | Speedup | Peak RSS After (MiB) | Output Parity |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| `pat.v4z` (`GCA_018852605.3.fa.gz`, `--streaming -t 10`) | `64.95` | `42.01` | `1.55x` (`-35.3%`) | `85.7` | `691,254,107 B` (exact) |
+| `v1.1.v4z` (`hg002v1.1.fasta.gz`, `--streaming -t 10`) | `106.41` | `77.89` | `1.37x` (`-26.8%`) | `94.5` | `1,376,219,303 B` (exact) |
+| `pat_chr1.fa` (`245 MB`, `--streaming -t 1`) | `9.36` | `8.16` | `1.15x` (`-12.8%`) | `22.8` | `6a868db8...58085` (exact) |
+| `pat_chr1.fa` (`245 MB`, `--streaming -t 10`) | `3.82` | `2.78` | `1.37x` (`-27.2%`) | `54.9` | `6a868db8...58085` (exact) |
+| `pat_chr1.fa` (`245 MB`, non-streaming `-t 10`) | `3.66` | `2.52` | `1.45x` (`-31.1%`) | `363.4` | `6a868db8...58085` (exact) |
+
+### Controlled Ablation on `pat_chr1.fa` (`245 MB` Uncompressed, After `89e45bc`)
 
 | Mode | Wall Time (s) | Speedup vs `-t 1` | Peak RSS (MiB) | SHA-256 |
 | :--- | ---: | ---: | ---: | :--- |
-| `--streaming -t 1` | `9.36` | `1.00x` | `20.3` | `6a868db8...58085` |
-| `--streaming -t 10` | `3.82` | `2.45x` | `58.7` | `6a868db8...58085` |
-| Non-streaming `-t 10` | `3.66` | `2.56x` | `354.3` | `6a868db8...58085` |
+| `--streaming -t 1` | `8.16` | `1.00x` | `22.8` | `6a868db8...58085` |
+| `--streaming -t 10` | `2.78` | `2.94x` | `54.9` | `6a868db8...58085` |
+| Non-streaming `-t 10` | `2.52` | `3.24x` | `363.4` | `6a868db8...58085` |
 
 All three modes produced bit-for-bit identical `.v4z` archives.
 
