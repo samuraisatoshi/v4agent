@@ -55,7 +55,7 @@ Choose your compression profile once during archival:
 
 For FASTQ inputs, add `--fastq`. For large pipelines, add `--streaming` to keep bounded memory over pipes (including `.gz` and `.zst` inputs).
 
-See [Choosing a Profile and Workflows](Choosing-a-Profile-and-Workflows.md) for trade-offs by dataset type.
+See [Choosing a Profile and Workflows](https://github.com/samuraisatoshi/v4agent/wiki/Choosing-a-Profile-and-Workflows) for trade-offs by dataset type.
 
 ---
 
@@ -105,7 +105,7 @@ Most MCP hosts use the standard `mcpServers` JSON structure:
 }
 ```
 
-For OpenAI Codex CLI, OpenCode, Antigravity CLI (`agy`), ACP orchestrators, and xAI Grok MCP/ACP setups, see [Workbench Integrations](Workbench-Integrations.md).
+For OpenAI Codex CLI, OpenCode, Antigravity CLI (`agy`), ACP orchestrators, and xAI Grok MCP/ACP setups, see [Workbench Integrations](https://github.com/samuraisatoshi/v4agent/wiki/Workbench-Integrations).
 
 ---
 
