@@ -231,6 +231,7 @@ pub fn compress_paired_fastq<W: Write>(
             base_count: a.seq.len() as u64,
             mate_pair_group: pair_idx as u32,
             mate_role: 1,
+            kmer_sketch: Vec::new(),
         });
         record_entries.push(RecordIndexEntry {
             record_index: (pair_idx * 2 + 1) as u32,
@@ -243,6 +244,7 @@ pub fn compress_paired_fastq<W: Write>(
             base_count: b.seq.len() as u64,
             mate_pair_group: pair_idx as u32,
             mate_role: 2,
+            kmer_sketch: Vec::new(),
         });
         r1_offset += a_bytes;
         r2_offset += b_bytes;

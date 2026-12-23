@@ -6,8 +6,10 @@ use v4proto::read_footer_from_archive;
 use v4stream::chunker::TransparentReader;
 use v4stream::{
     compress_paired_fastq, compress_stream, decompress_paired_fastq, decompress_stream,
-    diff_indexed_archives, ByteRangeSource, CompressOptions, CompressionProfile, DiffOptions,
-    FileRangeSource, HttpRangeSource, IndexedArchive, StreamDecoder, StreamEncoder, StreamError,
+    diff_cohort_footers, diff_indexed_archives, parse_bed_regions, summarize_divergent_edits,
+    write_paired_divergent_fasta, ByteRangeSource, CompressOptions, CompressionProfile,
+    DiffOptions, EditSummaryOptions, FileRangeSource, GenomicRegion, HttpRangeSource,
+    IndexedArchive, StreamDecoder, StreamEncoder, StreamError,
 };
 
 fn parse_size_arg(raw: &str) -> Result<usize, StreamError> {
@@ -39,7 +41,10 @@ fn open_output(path: &str) -> Result<Box<dyn Write>, StreamError> {
     if path == "-" {
         Ok(Box::new(io::stdout().lock()))
     } else {
-        Ok(Box::new(BufWriter::new(File::create(path)?)))
+        Ok(Box::new(BufWriter::with_capacity(
+            1024 * 1024,
+            File::create(path)?,
+        )))
     }
 }
 
@@ -61,6 +66,8 @@ fn run_cli() -> Result<(), StreamError> {
     let mut accession_filter: Option<String> = None;
     let mut tag_filter: Option<(String, String)> = None;
     let mut frame_filter: Vec<u32> = Vec::new();
+    let mut region_filters: Vec<GenomicRegion> = Vec::new();
+    let mut bed_path: Option<String> = None;
     let mut opts = CompressOptions::default();
     let mut max_output = usize::MAX;
     let mut streaming_mode = false;
@@ -70,16 +77,33 @@ fn run_cli() -> Result<(), StreamError> {
     let mut json_output = false;
     let mut extract_div_a: Option<String> = None;
     let mut extract_div_b: Option<String> = None;
+    let mut emit_edits = false;
+    let mut paired_prefix: Option<String> = None;
+    let mut cohort_paths: Vec<String> = Vec::new();
 
     let mut i = 2usize;
     while i < args.len() {
         match args[i].as_str() {
             "-i" | "--input" => {
                 i += 1;
-                input_path = args
+                let v = args
                     .get(i)
                     .ok_or_else(|| StreamError::InvalidArgument("missing --input value".to_string()))?
                     .clone();
+                if cmd == "diff-cohort" {
+                    cohort_paths.push(v);
+                } else {
+                    input_path = v;
+                }
+            }
+            "--archives" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    StreamError::InvalidArgument("missing --archives value".to_string())
+                })?;
+                for part in v.split(',').filter(|s| !s.trim().is_empty()) {
+                    cohort_paths.push(part.trim().to_string());
+                }
             }
             "-o" | "--output" => {
                 i += 1;
@@ -132,6 +156,21 @@ fn run_cli() -> Result<(), StreamError> {
                     .map_err(|_| StreamError::InvalidArgument(format!("invalid frame: {v}")))?;
                 frame_filter.push(idx);
             }
+            "--region" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| StreamError::InvalidArgument("missing --region value".to_string()))?;
+                region_filters.push(GenomicRegion::parse(v)?);
+            }
+            "--bed" => {
+                i += 1;
+                bed_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| StreamError::InvalidArgument("missing --bed value".to_string()))?
+                        .clone(),
+                );
+            }
             "--frames" => {
                 i += 1;
                 let v = args
@@ -166,6 +205,17 @@ fn run_cli() -> Result<(), StreamError> {
                     .clone();
             }
             "--strict-bytes" => strict_bytes = true,
+            "--emit-edits" => emit_edits = true,
+            "--paired-prefix" => {
+                i += 1;
+                paired_prefix = Some(
+                    args.get(i)
+                        .ok_or_else(|| {
+                            StreamError::InvalidArgument("missing --paired-prefix value".to_string())
+                        })?
+                        .clone(),
+                );
+            }
             "--json" => json_output = true,
             "--extract-divergent-a" => {
                 i += 1;
@@ -246,7 +296,7 @@ fn run_cli() -> Result<(), StreamError> {
             if streaming_mode {
                 let mut tr = TransparentReader::new(reader)?;
                 let mut enc = StreamEncoder::new(opts)?;
-                let mut buf = vec![0u8; 64 * 1024];
+                let mut buf = vec![0u8; 1024 * 1024];
                 loop {
                     let n = tr.read(&mut buf)?;
                     if n == 0 {
@@ -315,6 +365,10 @@ fn run_cli() -> Result<(), StreamError> {
         }
         "query" | "slice" => {
             let is_slice = cmd == "slice";
+            if let Some(ref bp) = bed_path {
+                let text = fs::read_to_string(bp)?;
+                region_filters.extend(parse_bed_regions(&text)?);
+            }
             let writer = open_output(&output_path)?;
             if input_path.starts_with("http://") || input_path.starts_with("https://") {
                 let archive = IndexedArchive::open(HttpRangeSource::connect(&input_path)?)?;
@@ -324,6 +378,7 @@ fn run_cli() -> Result<(), StreamError> {
                     accession_filter.as_deref(),
                     tag_filter.as_ref(),
                     &frame_filter,
+                    &region_filters,
                     writer,
                 )?;
             } else {
@@ -334,6 +389,7 @@ fn run_cli() -> Result<(), StreamError> {
                     accession_filter.as_deref(),
                     tag_filter.as_ref(),
                     &frame_filter,
+                    &region_filters,
                     writer,
                 )?;
             }
@@ -353,7 +409,7 @@ fn run_cli() -> Result<(), StreamError> {
                 archive_a_path.starts_with("http://") || archive_a_path.starts_with("https://");
             let is_http_b =
                 archive_b_path.starts_with("http://") || archive_b_path.starts_with("https://");
-            let summary = match (is_http_a, is_http_b) {
+            let (summary, edits_summary) = match (is_http_a, is_http_b) {
                 (false, false) => {
                     let aa = IndexedArchive::open(FileRangeSource::open(&archive_a_path)?)?;
                     let ab = IndexedArchive::open(FileRangeSource::open(&archive_b_path)?)?;
@@ -368,7 +424,20 @@ fn run_cli() -> Result<(), StreamError> {
                         &s.divergent_frame_indices_b,
                         extract_div_b.as_deref(),
                     )?;
-                    s
+                    write_paired_if_requested(&aa, &ab, strict_bytes, paired_prefix.as_deref())?;
+                    let e = if emit_edits {
+                        Some(summarize_divergent_edits(
+                            &aa,
+                            &ab,
+                            &EditSummaryOptions {
+                                strict_bytes,
+                                ..Default::default()
+                            },
+                        )?)
+                    } else {
+                        None
+                    };
+                    (s, e)
                 }
                 (true, true) => {
                     let aa = IndexedArchive::open(HttpRangeSource::connect(&archive_a_path)?)?;
@@ -384,7 +453,20 @@ fn run_cli() -> Result<(), StreamError> {
                         &s.divergent_frame_indices_b,
                         extract_div_b.as_deref(),
                     )?;
-                    s
+                    write_paired_if_requested(&aa, &ab, strict_bytes, paired_prefix.as_deref())?;
+                    let e = if emit_edits {
+                        Some(summarize_divergent_edits(
+                            &aa,
+                            &ab,
+                            &EditSummaryOptions {
+                                strict_bytes,
+                                ..Default::default()
+                            },
+                        )?)
+                    } else {
+                        None
+                    };
+                    (s, e)
                 }
                 (true, false) => {
                     let aa = IndexedArchive::open(HttpRangeSource::connect(&archive_a_path)?)?;
@@ -400,7 +482,20 @@ fn run_cli() -> Result<(), StreamError> {
                         &s.divergent_frame_indices_b,
                         extract_div_b.as_deref(),
                     )?;
-                    s
+                    write_paired_if_requested(&aa, &ab, strict_bytes, paired_prefix.as_deref())?;
+                    let e = if emit_edits {
+                        Some(summarize_divergent_edits(
+                            &aa,
+                            &ab,
+                            &EditSummaryOptions {
+                                strict_bytes,
+                                ..Default::default()
+                            },
+                        )?)
+                    } else {
+                        None
+                    };
+                    (s, e)
                 }
                 (false, true) => {
                     let aa = IndexedArchive::open(FileRangeSource::open(&archive_a_path)?)?;
@@ -416,10 +511,42 @@ fn run_cli() -> Result<(), StreamError> {
                         &s.divergent_frame_indices_b,
                         extract_div_b.as_deref(),
                     )?;
-                    s
+                    write_paired_if_requested(&aa, &ab, strict_bytes, paired_prefix.as_deref())?;
+                    let e = if emit_edits {
+                        Some(summarize_divergent_edits(
+                            &aa,
+                            &ab,
+                            &EditSummaryOptions {
+                                strict_bytes,
+                                ..Default::default()
+                            },
+                        )?)
+                    } else {
+                        None
+                    };
+                    (s, e)
                 }
             };
-            if json_output {
+            if let Some(edits) = edits_summary {
+                if json_output {
+                    let combined = serde_json::json!({
+                        "diff": summary,
+                        "edits": edits,
+                    });
+                    let json = serde_json::to_string_pretty(&combined)
+                        .map_err(|e| StreamError::Format(e.to_string()))?;
+                    println!("{json}");
+                } else {
+                    println!(
+                        "blocks={} subs={} ins={} del={} structural_skipped={}",
+                        edits.blocks_analyzed,
+                        edits.total_substitutions,
+                        edits.total_insertions,
+                        edits.total_deletions,
+                        edits.structural_blocks_skipped
+                    );
+                }
+            } else if json_output {
                 let json = serde_json::to_string_pretty(&summary)
                     .map_err(|e| StreamError::Format(e.to_string()))?;
                 println!("{json}");
@@ -462,6 +589,65 @@ fn run_cli() -> Result<(), StreamError> {
                     summary.stage2_read_pct_b,
                     summary.bytes_skipped_pct_b
                 );
+                if let (Some(j), Some(ani)) = (summary.sketch_jaccard, summary.estimated_ani_pct) {
+                    println!("sketch_jaccard={j:.4} estimated_ani={ani:.2}%");
+                }
+            }
+            Ok(())
+        }
+        "diff-cohort" => {
+            if cohort_paths.len() < 2 {
+                return Err(StreamError::InvalidArgument(
+                    "diff-cohort requires at least 2 archives via -i or --archives".to_string(),
+                ));
+            }
+            let mut opened = Vec::with_capacity(cohort_paths.len());
+            for p in &cohort_paths {
+                let (footer, total_len, footer_io) =
+                    if p.starts_with("http://") || p.starts_with("https://") {
+                        let a = IndexedArchive::open(HttpRangeSource::connect(p)?)?;
+                        let t = a.source().total_len()?;
+                        let f_io = t.saturating_sub(a.trailer().footer_offset);
+                        (a.footer().clone(), t, f_io)
+                    } else {
+                        let a = IndexedArchive::open(FileRangeSource::open(p)?)?;
+                        let t = a.source().total_len()?;
+                        let f_io = t.saturating_sub(a.trailer().footer_offset);
+                        (a.footer().clone(), t, f_io)
+                    };
+                opened.push((p.clone(), footer, total_len, footer_io));
+            }
+            let refs: Vec<(&str, &v4proto::container::v1::V4FooterIndex, u64, u64)> = opened
+                .iter()
+                .map(|(p, f, t, fio)| (p.as_str(), f, *t, *fio))
+                .collect();
+            let summary = diff_cohort_footers(&refs, strict_bytes)?;
+            if json_output {
+                let json = serde_json::to_string_pretty(&summary)
+                    .map_err(|e| StreamError::Format(e.to_string()))?;
+                println!("{json}");
+            } else {
+                println!(
+                    "mode={} archives={} unique_frames={} core={} accessory={} singleton={}",
+                    summary.fingerprint_mode,
+                    summary.archive_count,
+                    summary.total_unique_frames,
+                    summary.core_frames_all,
+                    summary.accessory_frames,
+                    summary.singleton_frames
+                );
+                for pm in &summary.pairwise {
+                    println!(
+                        "pair={} <-> {} shared={}/{} frame_jaccard={:.4} skip_a={:.2}% skip_b={:.2}%",
+                        pm.label_a,
+                        pm.label_b,
+                        pm.shared_frames,
+                        pm.union_frames,
+                        pm.frame_jaccard,
+                        pm.stage2_skip_pct_a,
+                        pm.stage2_skip_pct_b
+                    );
+                }
             }
             Ok(())
         }
@@ -495,8 +681,25 @@ fn execute_query_or_slice<S: ByteRangeSource, W: Write>(
     accession_filter: Option<&str>,
     tag_filter: Option<&(String, String)>,
     frame_filter: &[u32],
+    region_filters: &[GenomicRegion],
     mut writer: W,
 ) -> Result<(), StreamError> {
+    if !region_filters.is_empty() {
+        if is_slice {
+            let payload = archive.extract_regions(region_filters)?;
+            writer.write_all(&payload)?;
+        } else {
+            let mut resolved = Vec::with_capacity(region_filters.len());
+            for region in region_filters {
+                resolved.push(archive.resolve_region(region)?);
+            }
+            let json = serde_json::to_string_pretty(&resolved)
+                .map_err(|e| StreamError::Format(e.to_string()))?;
+            writeln!(writer, "{json}")?;
+        }
+        writer.flush()?;
+        return Ok(());
+    }
     if !frame_filter.is_empty() {
         if is_slice {
             for payload in archive.extract_frames(frame_filter)? {
@@ -555,6 +758,21 @@ fn extract_divergent_if_requested<S: ByteRangeSource>(
         writer.write_all(&payload)?;
     }
     writer.flush()?;
+    Ok(())
+}
+
+fn write_paired_if_requested<SA: ByteRangeSource, SB: ByteRangeSource>(
+    archive_a: &IndexedArchive<SA>,
+    archive_b: &IndexedArchive<SB>,
+    strict_bytes: bool,
+    prefix: Option<&str>,
+) -> Result<(), StreamError> {
+    let Some(pfx) = prefix else {
+        return Ok(());
+    };
+    let mut wa = open_output(&format!("{pfx}.a.fa"))?;
+    let mut wb = open_output(&format!("{pfx}.b.fa"))?;
+    let _ = write_paired_divergent_fasta(archive_a, archive_b, strict_bytes, &mut wa, &mut wb)?;
     Ok(())
 }
 

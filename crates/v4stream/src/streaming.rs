@@ -1,39 +1,45 @@
 use std::collections::BTreeMap;
 
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use v4proto::container::v1::{
-    FrameEntry, FrameKind, OntologicalDeltaSummary, RecordIndexEntry, SequenceFormat, TagPosting,
-    V4FooterIndex,
+    FrameEntry, RecordIndexEntry, SequenceFormat, TagPosting, V4FooterIndex,
 };
 use v4proto::{
     canonicalize_footer, decode_footer_from_slice, encode_footer_with_trailer,
     validate_one_hop_keyframes, FooterError, FooterTrailer, FOOTER_MAGIC, FOOTER_TRAILER_BYTES,
 };
 
-use crate::chunker::{compute_sequence_sha256, line_content, parse_header_metadata, CdcState, RecordMeta};
-use crate::engine::{aggregate_ontology, ontology_from_frame, CompressOptions, CompressionProfile};
-use crate::error::StreamError;
-use crate::fast::{
-    compress_fast_frame, decompress_fast_frame, inspect_fast_frame_header, FAST_HEADER_BYTES,
-    FAST_MAGIC,
+use crate::chunker::{line_content, parse_header_metadata, CdcState, RecordChunk, RecordMeta};
+use crate::engine::{
+    aggregate_ontology, build_pool, encode_fast_chunk, encode_founder_group,
+    encode_independent_chunk, CompressOptions, CompressionProfile, EncodedChunkResult,
 };
+use crate::error::StreamError;
+use crate::fast::{decompress_fast_frame, inspect_fast_frame_header, FAST_HEADER_BYTES, FAST_MAGIC};
+use crate::sketch::{merge_into_sketch, push_sketch_tail, SKETCH_SIZE};
 
 const V4ZIP_MAGIC: [u8; 8] = *b"V4ZIPNEW";
 
-struct ActiveFounder {
-    frame_index: u32,
-    encoder: v4zip_sys::FounderEncoder,
-    deltas_emitted: usize,
+struct PendingStreamChunk {
+    chunk: RecordChunk,
+    record_count: u32,
 }
 
 pub struct StreamEncoder {
     opts: CompressOptions,
+    pool: rayon::ThreadPool,
+    batch_window: usize,
+    pending_chunks: Vec<PendingStreamChunk>,
     hasher: Sha256,
     total_original_bytes: u64,
     line_buf: Vec<u8>,
     fastq_lines: Vec<Vec<u8>>,
     cur_bytes: Vec<u8>,
     cur_records: Vec<RecordMeta>,
+    cur_fasta_starts: Vec<(u32, usize)>,
+    cur_continuation_prefix: Vec<u8>,
+    active_fasta_tail: Vec<u8>,
     cur_bases: u64,
     cur_fasta_continuation: bool,
     pending_continuation: bool,
@@ -42,7 +48,6 @@ pub struct StreamEncoder {
     cur_record_count: u32,
     active_fasta_record_pos: Option<usize>,
     next_record_index: u32,
-    active_founder: Option<ActiveFounder>,
     frame_entries: Vec<FrameEntry>,
     record_entries: Vec<RecordIndexEntry>,
     tag_map: BTreeMap<(String, String), Vec<u32>>,
@@ -59,15 +64,34 @@ impl StreamEncoder {
                 "frame_size_bytes must be greater than zero".to_string(),
             ));
         }
+        let pool = build_pool(opts.threads)?;
+        let num_threads = pool.current_num_threads().max(1);
+        let batch_window = if (opts.fast_mode && opts.profile == CompressionProfile::MaxCompression)
+            || opts.keyframe_interval <= 1
+        {
+            if num_threads == 1 {
+                1
+            } else {
+                (num_threads * 2).clamp(2, 32)
+            }
+        } else {
+            num_threads.clamp(1, 8) * opts.keyframe_interval
+        };
         let cdc_state = CdcState::new(opts.frame_size_bytes);
         Ok(Self {
             opts,
+            pool,
+            batch_window,
+            pending_chunks: Vec::with_capacity(batch_window),
             hasher: Sha256::new(),
             total_original_bytes: 0,
             line_buf: Vec::new(),
             fastq_lines: Vec::with_capacity(4),
             cur_bytes: Vec::new(),
             cur_records: Vec::new(),
+            cur_fasta_starts: Vec::new(),
+            cur_continuation_prefix: Vec::new(),
+            active_fasta_tail: Vec::with_capacity(32),
             cur_bases: 0,
             cur_fasta_continuation: false,
             pending_continuation: false,
@@ -76,7 +100,6 @@ impl StreamEncoder {
             cur_record_count: 0,
             active_fasta_record_pos: None,
             next_record_index: 0,
-            active_founder: None,
             frame_entries: Vec::new(),
             record_entries: Vec::new(),
             tag_map: BTreeMap::new(),
@@ -85,6 +108,132 @@ impl StreamEncoder {
             out_queue: Vec::new(),
             finished: false,
         })
+    }
+
+    pub fn batch_window(&self) -> usize {
+        self.batch_window
+    }
+
+    fn flush_pending_batch(&mut self) -> Result<(), StreamError> {
+        if self.pending_chunks.is_empty() {
+            return Ok(());
+        }
+        let taken = std::mem::take(&mut self.pending_chunks);
+        let base_idx = self.frame_entries.len() as u32;
+        let (chunks, rec_counts): (Vec<RecordChunk>, Vec<u32>) = taken
+            .into_iter()
+            .map(|p| (p.chunk, p.record_count))
+            .unzip();
+
+        let fastq = self.opts.fastq;
+        let profile = self.opts.profile;
+        let encoded_frames: Vec<EncodedChunkResult> =
+            if self.opts.fast_mode && profile == CompressionProfile::MaxCompression {
+                self.pool.install(|| {
+                    chunks
+                        .par_iter()
+                        .map(|c| encode_fast_chunk(c, fastq))
+                        .collect::<Result<Vec<_>, _>>()
+                })?
+            } else if self.opts.keyframe_interval <= 1 {
+                self.pool.install(|| {
+                    chunks
+                        .par_iter()
+                        .map(|c| encode_independent_chunk(c, fastq, profile))
+                        .collect::<Result<Vec<_>, _>>()
+                })?
+            } else {
+                let interval = self.opts.keyframe_interval;
+                let group_slices: Vec<(u32, &[RecordChunk])> = chunks
+                    .chunks(interval)
+                    .enumerate()
+                    .map(|(g, slice)| (base_idx + (g * interval) as u32, slice))
+                    .collect();
+                let nested = self.pool.install(|| {
+                    group_slices
+                        .par_iter()
+                        .map(|(start_idx, slice)| {
+                            encode_founder_group(*start_idx, slice, fastq, profile)
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })?;
+                nested.into_iter().flatten().collect()
+            };
+
+        for (local_idx, ((chunk, rec_count), enc)) in chunks
+            .into_iter()
+            .zip(rec_counts.into_iter())
+            .zip(encoded_frames.into_iter())
+            .enumerate()
+        {
+            let idx = base_idx + local_idx as u32;
+            let compressed_bytes = enc.frame_bytes.len() as u64;
+            self.out_queue.extend_from_slice(&enc.frame_bytes);
+
+            self.frame_entries.push(FrameEntry {
+                frame_index: idx,
+                byte_offset: self.byte_offset,
+                compressed_bytes,
+                original_bytes: enc.original_bytes,
+                dna_bases: enc.dna_bases,
+                original_crc32: enc.original_crc32,
+                frame_version: enc.frame_version,
+                kind: enc.kind as i32,
+                has_founder: enc.has_founder,
+                founder_frame_index: enc.founder_frame_index,
+                fasta_continuation: chunk.fasta_continuation,
+                first_record_index: chunk.first_record_index,
+                record_count: rec_count,
+                ontology: enc.ontology,
+                original_sha256: enc.original_sha256,
+                sequence_sha256: enc.sequence_sha256,
+            });
+
+            for rec in chunk.records {
+                for (k, v) in &rec.tags {
+                    self.tag_map
+                        .entry((k.clone(), v.clone()))
+                        .or_default()
+                        .push(rec.record_index);
+                }
+                self.record_entries.push(RecordIndexEntry {
+                    record_index: rec.record_index,
+                    accession: rec.accession,
+                    header: rec.header,
+                    first_frame_index: idx,
+                    frame_span: rec.frame_span,
+                    offset_in_first_frame: rec.offset_in_frame,
+                    record_bytes: rec.record_bytes,
+                    base_count: rec.base_count,
+                    mate_pair_group: 0,
+                    mate_role: 0,
+                    kmer_sketch: rec.kmer_sketch,
+                });
+            }
+
+            self.byte_offset += compressed_bytes;
+            self.total_dna_bases += chunk.total_bases;
+
+            for (rec_idx, partial) in enc.record_sketches {
+                if let Some(rec) = self.record_entries.get_mut(rec_idx as usize) {
+                    if rec.record_index == rec_idx {
+                        merge_into_sketch(&mut rec.kmer_sketch, &partial, SKETCH_SIZE);
+                        continue;
+                    }
+                }
+                if let Ok(pos) = self
+                    .record_entries
+                    .binary_search_by_key(&rec_idx, |r| r.record_index)
+                {
+                    merge_into_sketch(
+                        &mut self.record_entries[pos].kmer_sketch,
+                        &partial,
+                        SKETCH_SIZE,
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     fn emit_chunk(&mut self) -> Result<(), StreamError> {
@@ -113,152 +262,22 @@ impl StreamEncoder {
         self.cur_first_record_index = 0;
         self.cur_record_count = 0;
 
-        let idx = self.frame_entries.len() as u32;
-        let orig_len = chunk_bytes.len() as u64;
-        let crc = v4proto::crc32(&chunk_bytes);
-        let original_sha256 = Sha256::digest(&chunk_bytes).to_vec();
-        let sequence_sha256 = compute_sequence_sha256(&chunk_bytes, self.opts.fastq);
-
-        let sys_profile = match self.opts.profile {
-            CompressionProfile::MaxCompression => v4zip_sys::CompressionProfile::MaxCompression,
-            CompressionProfile::StreamOptimized => v4zip_sys::CompressionProfile::StreamOptimized,
-        };
-        let (frame_bytes, frame_version, kind, has_founder, founder_frame_index, dna_bases, onto) =
-            if self.opts.fast_mode && self.opts.profile == CompressionProfile::MaxCompression {
-                let frame = compress_fast_frame(&chunk_bytes, self.opts.fastq)?;
-                let onto = OntologicalDeltaSummary {
-                    total_bases: chunk_bases,
-                    literal_bases: chunk_bases,
-                    dna_strategy: 255,
-                    ..Default::default()
-                };
-                (
-                    frame,
-                    1u32,
-                    FrameKind::FastZstd,
-                    false,
-                    0u32,
-                    chunk_bases,
-                    onto,
-                )
-            } else if self.opts.keyframe_interval <= 1 {
-                let frame = v4zip_sys::compress_frame_with_profile(
-                    &chunk_bytes,
-                    self.opts.fastq,
-                    chunk_cont,
-                    false,
-                    sys_profile,
-                )?;
-                let onto = ontology_from_frame(&frame, orig_len, crc);
-                let total_bases = onto.total_bases;
-                let kind = if self.opts.profile == CompressionProfile::StreamOptimized {
-                    FrameKind::StreamOptimized
-                } else {
-                    FrameKind::Independent
-                };
-                (
-                    frame,
-                    5u32,
-                    kind,
-                    false,
-                    0u32,
-                    total_bases,
-                    onto,
-                )
-            } else {
-                let need_new_founder = match &self.active_founder {
-                    None => true,
-                    Some(af) => af.deltas_emitted + 1 >= self.opts.keyframe_interval,
-                };
-                if need_new_founder {
-                    self.active_founder = None;
-                    let (encoder, frame) = v4zip_sys::FounderEncoder::new_with_profile(
-                        &chunk_bytes,
-                        self.opts.fastq,
-                        sys_profile,
-                    )?;
-                    let onto = ontology_from_frame(&frame, orig_len, crc);
-                    let total_bases = onto.total_bases;
-                    self.active_founder = Some(ActiveFounder {
-                        frame_index: idx,
-                        encoder,
-                        deltas_emitted: 0,
-                    });
-                    (
-                        frame,
-                        5u32,
-                        FrameKind::FounderKeyframe,
-                        false,
-                        idx,
-                        total_bases,
-                        onto,
-                    )
-                } else {
-                    let af = self.active_founder.as_mut().unwrap();
-                    let frame = af
-                        .encoder
-                        .compress_delta(&chunk_bytes, self.opts.fastq, chunk_cont)?;
-                    af.deltas_emitted += 1;
-                    let founder_idx = af.frame_index;
-                    let onto = ontology_from_frame(&frame, orig_len, crc);
-                    let total_bases = onto.total_bases;
-                    (
-                        frame,
-                        5u32,
-                        FrameKind::Delta1hop,
-                        true,
-                        founder_idx,
-                        total_bases,
-                        onto,
-                    )
-                }
-            };
-
-        let compressed_bytes = frame_bytes.len() as u64;
-        self.out_queue.extend_from_slice(&frame_bytes);
-
-        self.frame_entries.push(FrameEntry {
-            frame_index: idx,
-            byte_offset: self.byte_offset,
-            compressed_bytes,
-            original_bytes: orig_len,
-            dna_bases,
-            original_crc32: crc,
-            frame_version,
-            kind: kind as i32,
-            has_founder,
-            founder_frame_index,
-            fasta_continuation: chunk_cont,
-            first_record_index: chunk_first_rec,
+        self.pending_chunks.push(PendingStreamChunk {
+            chunk: RecordChunk {
+                bytes: chunk_bytes,
+                records: chunk_records,
+                total_bases: chunk_bases,
+                fasta_continuation: chunk_cont,
+                first_record_index: chunk_first_rec,
+                fasta_starts: std::mem::take(&mut self.cur_fasta_starts),
+                continuation_sketch_prefix: std::mem::take(&mut self.cur_continuation_prefix),
+            },
             record_count: chunk_rec_count,
-            ontology: Some(onto),
-            original_sha256,
-            sequence_sha256,
         });
 
-        for rec in chunk_records {
-            for (k, v) in &rec.tags {
-                self.tag_map
-                    .entry((k.clone(), v.clone()))
-                    .or_default()
-                    .push(rec.record_index);
-            }
-            self.record_entries.push(RecordIndexEntry {
-                record_index: rec.record_index,
-                accession: rec.accession,
-                header: rec.header,
-                first_frame_index: idx,
-                frame_span: rec.frame_span,
-                offset_in_first_frame: rec.offset_in_frame,
-                record_bytes: rec.record_bytes,
-                base_count: rec.base_count,
-                mate_pair_group: 0,
-                mate_role: 0,
-            });
+        if self.pending_chunks.len() >= self.batch_window {
+            self.flush_pending_batch()?;
         }
-
-        self.byte_offset += compressed_bytes;
-        self.total_dna_bases += chunk_bases;
         Ok(())
     }
 
@@ -266,6 +285,7 @@ impl StreamEncoder {
         if !self.opts.fastq {
             if line.first() == Some(&b'>') {
                 self.active_fasta_record_pos = None;
+                self.active_fasta_tail.clear();
                 self.pending_continuation = false;
                 let should_flush = if self.opts.cdc {
                     !self.cur_bytes.is_empty()
@@ -291,24 +311,28 @@ impl StreamEncoder {
                 let header_len = line.len() as u64;
                 self.cur_bytes.extend_from_slice(line);
                 let rec_idx = self.next_record_index;
+                self.cur_fasta_starts.push((rec_idx, offset_in_frame as usize));
                 for (k, v) in &tags {
                     self.tag_map
                         .entry((k.clone(), v.clone()))
                         .or_default()
                         .push(rec_idx);
                 }
+                let next_frame_index =
+                    (self.frame_entries.len() + self.pending_chunks.len()) as u32;
                 let pos = self.record_entries.len();
                 self.record_entries.push(RecordIndexEntry {
                     record_index: rec_idx,
                     accession,
                     header,
-                    first_frame_index: self.frame_entries.len() as u32,
+                    first_frame_index: next_frame_index,
                     frame_span: 1,
                     offset_in_first_frame: offset_in_frame,
                     record_bytes: header_len,
                     base_count: 0,
                     mate_pair_group: 0,
                     mate_role: 0,
+                    kmer_sketch: Vec::new(),
                 });
                 self.active_fasta_record_pos = Some(pos);
                 self.cur_record_count += 1;
@@ -327,12 +351,15 @@ impl StreamEncoder {
                         self.emit_chunk()?;
                         self.cur_fasta_continuation = true;
                         self.cur_first_record_index = self.record_entries[pos].record_index;
+                        self.cur_continuation_prefix = self.active_fasta_tail.clone();
                         self.record_entries[pos].frame_span =
                             self.record_entries[pos].frame_span.saturating_add(1);
                     }
-                    let seq_bases = line_content(line).len() as u64;
+                    let content = line_content(line);
+                    let seq_bases = content.len() as u64;
                     let line_len = line.len() as u64;
                     self.cur_bytes.extend_from_slice(line);
+                    push_sketch_tail(&mut self.active_fasta_tail, content);
                     self.cur_bases += seq_bases;
                     self.record_entries[pos].record_bytes += line_len;
                     self.record_entries[pos].base_count += seq_bases;
@@ -344,6 +371,7 @@ impl StreamEncoder {
                         if self.cur_bytes.is_empty() && self.pending_continuation {
                             self.cur_fasta_continuation = true;
                             self.cur_first_record_index = self.record_entries[pos].record_index;
+                            self.cur_continuation_prefix = self.active_fasta_tail.clone();
                             self.record_entries[pos].frame_span =
                                 self.record_entries[pos].frame_span.saturating_add(1);
                             self.pending_continuation = false;
@@ -357,6 +385,7 @@ impl StreamEncoder {
                             None => {
                                 let seq_bases = rem_content.len() as u64;
                                 self.cur_bytes.extend_from_slice(rem);
+                                push_sketch_tail(&mut self.active_fasta_tail, rem_content);
                                 self.cur_bases += seq_bases;
                                 self.record_entries[pos].record_bytes += rem.len() as u64;
                                 self.record_entries[pos].base_count += seq_bases;
@@ -371,6 +400,7 @@ impl StreamEncoder {
                                 let seg = &rem[..take];
                                 let seg_bases = cut_len as u64;
                                 self.cur_bytes.extend_from_slice(seg);
+                                push_sketch_tail(&mut self.active_fasta_tail, &rem_content[..cut_len]);
                                 self.cur_bases += seg_bases;
                                 self.record_entries[pos].record_bytes += seg.len() as u64;
                                 self.record_entries[pos].base_count += seg_bases;
@@ -451,6 +481,7 @@ impl StreamEncoder {
                     base_count: bases,
                     frame_span: 1,
                     tags,
+                    kmer_sketch: Vec::new(),
                 });
                 self.cur_bases += bases;
                 self.cur_record_count += 1;
@@ -481,17 +512,23 @@ impl StreamEncoder {
         }
         self.hasher.update(data);
         self.total_original_bytes += data.len() as u64;
-        self.line_buf.extend_from_slice(data);
+        let mut buf = std::mem::take(&mut self.line_buf);
+        buf.extend_from_slice(data);
 
         let mut start = 0usize;
-        while let Some(rel) = self.line_buf[start..].iter().position(|&b| b == b'\n') {
+        while let Some(rel) = buf[start..].iter().position(|&b| b == b'\n') {
             let end = start + rel + 1;
-            let line = self.line_buf[start..end].to_vec();
-            self.process_line(&line)?;
+            self.process_line(&buf[start..end])?;
             start = end;
         }
-        if start > 0 {
-            self.line_buf.drain(..start);
+        if start < buf.len() {
+            if start > 0 {
+                buf.drain(..start);
+            }
+            self.line_buf = buf;
+        } else {
+            buf.clear();
+            self.line_buf = buf;
         }
         Ok(())
     }
@@ -516,8 +553,9 @@ impl StreamEncoder {
             return Err(StreamError::Format("truncated FASTQ record".to_string()));
         }
         self.active_fasta_record_pos = None;
+        self.active_fasta_tail.clear();
         self.emit_chunk()?;
-        self.active_founder = None;
+        self.flush_pending_batch()?;
 
         let tag_postings = std::mem::take(&mut self.tag_map)
             .into_iter()

@@ -1233,7 +1233,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "v4agent"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "libc",
  "prost",
@@ -1250,7 +1250,7 @@ dependencies = [
 
 [[package]]
 name = "v4proto"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -1260,7 +1260,7 @@ dependencies = [
 
 [[package]]
 name = "v4stream"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "rayon",
@@ -1276,7 +1276,7 @@ dependencies = [
 
 [[package]]
 name = "v4stream-ffi"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "v4proto",
  "v4stream",
@@ -1284,7 +1284,7 @@ dependencies = [
 
 [[package]]
 name = "v4zip-sys"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "cc",
 ]

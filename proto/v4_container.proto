@@ -72,6 +72,7 @@ message RecordIndexEntry {
   uint64 base_count = 8;
   uint32 mate_pair_group = 9;
   uint32 mate_role = 10;
+  repeated fixed64 kmer_sketch = 11;
 }
 
 message TagPosting {

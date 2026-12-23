@@ -4,6 +4,7 @@ use flate2::read::MultiGzDecoder;
 use sha2::{Digest, Sha256};
 
 use crate::error::StreamError;
+use crate::sketch::push_sketch_tail;
 
 #[derive(Debug, Clone)]
 pub struct RecordMeta {
@@ -15,6 +16,7 @@ pub struct RecordMeta {
     pub base_count: u64,
     pub frame_span: u32,
     pub tags: Vec<(String, String)>,
+    pub kmer_sketch: Vec<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -24,6 +26,8 @@ pub struct RecordChunk {
     pub total_bases: u64,
     pub fasta_continuation: bool,
     pub first_record_index: u32,
+    pub fasta_starts: Vec<(u32, usize)>,
+    pub continuation_sketch_prefix: Vec<u8>,
 }
 
 type ChainedReader<R> = Chain<Cursor<Vec<u8>>, R>;
@@ -263,6 +267,9 @@ pub fn chunk_records_with_mode<R: Read>(
 
     let mut cur_bytes: Vec<u8> = Vec::new();
     let mut cur_records: Vec<RecordMeta> = Vec::new();
+    let mut cur_fasta_starts: Vec<(u32, usize)> = Vec::new();
+    let mut cur_continuation_prefix: Vec<u8> = Vec::new();
+    let mut active_tail: Vec<u8> = Vec::with_capacity(32);
     let mut cur_bases = 0u64;
     let mut cur_fasta_continuation = false;
     let mut pending_continuation = false;
@@ -274,6 +281,8 @@ pub fn chunk_records_with_mode<R: Read>(
     let flush_chunk = |chunks: &mut Vec<RecordChunk>,
                        cur_bytes: &mut Vec<u8>,
                        cur_records: &mut Vec<RecordMeta>,
+                       cur_fasta_starts: &mut Vec<(u32, usize)>,
+                       cur_continuation_prefix: &mut Vec<u8>,
                        cur_bases: &mut u64,
                        cur_fasta_continuation: &mut bool,
                        cur_first_record_index: &mut u32,
@@ -298,6 +307,8 @@ pub fn chunk_records_with_mode<R: Read>(
                 total_bases: *cur_bases,
                 fasta_continuation: *cur_fasta_continuation,
                 first_record_index: chunk_first_rec,
+                fasta_starts: std::mem::take(cur_fasta_starts),
+                continuation_sketch_prefix: std::mem::take(cur_continuation_prefix),
             });
             *cur_bases = 0;
             *cur_fasta_continuation = false;
@@ -318,6 +329,7 @@ pub fn chunk_records_with_mode<R: Read>(
 
             if line.first() == Some(&b'>') {
                 active_rec_loc = None;
+                active_tail.clear();
                 pending_continuation = false;
                 let should_flush = if cdc {
                     !cur_bytes.is_empty()
@@ -332,6 +344,8 @@ pub fn chunk_records_with_mode<R: Read>(
                         &mut chunks,
                         &mut cur_bytes,
                         &mut cur_records,
+                        &mut cur_fasta_starts,
+                        &mut cur_continuation_prefix,
                         &mut cur_bases,
                         &mut cur_fasta_continuation,
                         &mut cur_first_record_index,
@@ -349,6 +363,7 @@ pub fn chunk_records_with_mode<R: Read>(
                 let offset_in_frame = cur_bytes.len() as u64;
                 let header_len = line.len() as u64;
                 cur_bytes.extend_from_slice(&line);
+                cur_fasta_starts.push((next_record_index, offset_in_frame as usize));
                 let r_pos = cur_records.len();
                 cur_records.push(RecordMeta {
                     record_index: next_record_index,
@@ -359,6 +374,7 @@ pub fn chunk_records_with_mode<R: Read>(
                     base_count: 0,
                     frame_span: 1,
                     tags,
+                    kmer_sketch: Vec::new(),
                 });
                 active_rec_loc = Some((usize::MAX, r_pos));
                 active_rec_id = next_record_index;
@@ -378,6 +394,8 @@ pub fn chunk_records_with_mode<R: Read>(
                             &mut chunks,
                             &mut cur_bytes,
                             &mut cur_records,
+                            &mut cur_fasta_starts,
+                            &mut cur_continuation_prefix,
                             &mut cur_bases,
                             &mut cur_fasta_continuation,
                             &mut cur_first_record_index,
@@ -385,6 +403,7 @@ pub fn chunk_records_with_mode<R: Read>(
                         );
                         cur_fasta_continuation = true;
                         cur_first_record_index = active_rec_id;
+                        cur_continuation_prefix = active_tail.clone();
                         if let Some((c_idx, r_idx)) = active_rec_loc {
                             let rec = if c_idx == usize::MAX {
                                 &mut cur_records[r_idx]
@@ -394,9 +413,11 @@ pub fn chunk_records_with_mode<R: Read>(
                             rec.frame_span = rec.frame_span.saturating_add(1);
                         }
                     }
-                    let seq_bases = line_content(&line).len() as u64;
+                    let content = line_content(&line);
+                    let seq_bases = content.len() as u64;
                     let line_len = line.len() as u64;
                     cur_bytes.extend_from_slice(&line);
+                    push_sketch_tail(&mut active_tail, content);
                     cur_bases += seq_bases;
                     if let Some((c_idx, r_idx)) = active_rec_loc {
                         let rec = if c_idx == usize::MAX {
@@ -415,6 +436,7 @@ pub fn chunk_records_with_mode<R: Read>(
                         if cur_bytes.is_empty() && pending_continuation {
                             cur_fasta_continuation = true;
                             cur_first_record_index = active_rec_id;
+                            cur_continuation_prefix = active_tail.clone();
                             pending_continuation = false;
                             if let Some((c_idx, r_idx)) = active_rec_loc {
                                 let rec = if c_idx == usize::MAX {
@@ -443,6 +465,7 @@ pub fn chunk_records_with_mode<R: Read>(
                                 let seq_bases = rem_content.len() as u64;
                                 let rem_len = rem.len() as u64;
                                 cur_bytes.extend_from_slice(rem);
+                                push_sketch_tail(&mut active_tail, rem_content);
                                 cur_bases += seq_bases;
                                 if let Some((c_idx, r_idx)) = active_rec_loc {
                                     let rec = if c_idx == usize::MAX {
@@ -465,6 +488,7 @@ pub fn chunk_records_with_mode<R: Read>(
                                 let seg_bases = cut_len as u64;
                                 let seg_len = seg.len() as u64;
                                 cur_bytes.extend_from_slice(seg);
+                                push_sketch_tail(&mut active_tail, &rem_content[..cut_len]);
                                 cur_bases += seg_bases;
                                 if let Some((c_idx, r_idx)) = active_rec_loc {
                                     let rec = if c_idx == usize::MAX {
@@ -479,6 +503,8 @@ pub fn chunk_records_with_mode<R: Read>(
                                     &mut chunks,
                                     &mut cur_bytes,
                                     &mut cur_records,
+                                    &mut cur_fasta_starts,
+                                    &mut cur_continuation_prefix,
                                     &mut cur_bases,
                                     &mut cur_fasta_continuation,
                                     &mut cur_first_record_index,
@@ -549,6 +575,8 @@ pub fn chunk_records_with_mode<R: Read>(
                     &mut chunks,
                     &mut cur_bytes,
                     &mut cur_records,
+                    &mut cur_fasta_starts,
+                    &mut cur_continuation_prefix,
                     &mut cur_bases,
                     &mut cur_fasta_continuation,
                     &mut cur_first_record_index,
@@ -576,6 +604,7 @@ pub fn chunk_records_with_mode<R: Read>(
                 base_count: bases,
                 frame_span: 1,
                 tags,
+                kmer_sketch: Vec::new(),
             });
             cur_bases += bases;
             next_record_index += 1;
@@ -585,6 +614,8 @@ pub fn chunk_records_with_mode<R: Read>(
                     &mut chunks,
                     &mut cur_bytes,
                     &mut cur_records,
+                    &mut cur_fasta_starts,
+                    &mut cur_continuation_prefix,
                     &mut cur_bases,
                     &mut cur_fasta_continuation,
                     &mut cur_first_record_index,
@@ -599,6 +630,8 @@ pub fn chunk_records_with_mode<R: Read>(
         &mut chunks,
         &mut cur_bytes,
         &mut cur_records,
+        &mut cur_fasta_starts,
+        &mut cur_continuation_prefix,
         &mut cur_bases,
         &mut cur_fasta_continuation,
         &mut cur_first_record_index,
