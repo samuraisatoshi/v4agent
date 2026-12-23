@@ -2,23 +2,34 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        p
+    }
+}
+
 fn locate_v4zip_dir() -> PathBuf {
     if let Ok(explicit) = env::var("V4ZIP_SRC_DIR") {
         let p = PathBuf::from(explicit);
-        return p.canonicalize().unwrap_or_else(|e| {
+        let resolved = p.canonicalize().unwrap_or_else(|e| {
             panic!("failed to resolve V4ZIP_SRC_DIR {}: {}", p.display(), e);
         });
+        return strip_verbatim_prefix(resolved);
     }
     let manifest_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR missing"));
     let default_dir = manifest_dir.join("../../../v4zip");
-    default_dir.canonicalize().unwrap_or_else(|e| {
+    let resolved = default_dir.canonicalize().unwrap_or_else(|e| {
         panic!(
             "failed to locate upstream v4zip repository at {}: {}",
             default_dir.display(),
             e
         );
-    })
+    });
+    strip_verbatim_prefix(resolved)
 }
 
 fn pkg_config_query(flag: &str) -> Option<PathBuf> {
