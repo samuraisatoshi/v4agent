@@ -166,10 +166,26 @@ fn main() {
         core.define("V4ZIP_HAS_METAL", "1");
     }
 
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR missing"));
     for rel in cpp_sources {
         let full = v4zip_dir.join(rel);
         println!("cargo:rerun-if-changed={}", full.display());
-        core.file(full);
+        if is_msvc && rel == "src/ontology/persistent_homology_session.cpp" {
+            let src = std::fs::read_to_string(&full).unwrap_or_else(|e| {
+                panic!("failed to read {}: {}", full.display(), e);
+            });
+            let patched = src.replace(
+                "if (end_g < K16 || end_g > page_offset)",
+                "if (end_g < MdlAdmissionPolicy::kMotifLength || end_g > page_offset)",
+            );
+            let msvc_file = out_dir.join("persistent_homology_session_msvc.cpp");
+            std::fs::write(&msvc_file, patched).unwrap_or_else(|e| {
+                panic!("failed to write {}: {}", msvc_file.display(), e);
+            });
+            core.file(msvc_file);
+        } else {
+            core.file(full);
+        }
     }
     core.file("cpp/v4zip_ffi.cpp");
     core.compile("v4zip_core");

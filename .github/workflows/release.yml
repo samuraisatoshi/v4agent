@@ -10,6 +10,11 @@ on:
         description: "Release tag (e.g. v0.2.1)"
         required: true
         type: string
+      windows_only:
+        description: "Build only Windows x86_64 archive without overwriting published Unix assets"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -17,6 +22,7 @@ permissions:
 jobs:
   build:
     name: build (${{ matrix.target }})
+    if: ${{ !inputs.windows_only || matrix.target == 'x86_64-pc-windows-msvc' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -116,6 +122,19 @@ jobs:
             codesign --force --sign - "target/${{ matrix.target }}/release/v4stream"
           fi
 
+      - name: Smoke test Windows release binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = "v4agent\target\${{ matrix.target }}\release\v4agent.exe"
+          & $exe --version
+          $doc = & $exe doctor --json | Out-String
+          Write-Host $doc
+          $parsed = $doc | ConvertFrom-Json
+          if (-not $parsed.ok) {
+            throw "v4agent doctor failed on Windows"
+          }
+
       - name: Package release archive (Unix)
         if: runner.os != 'Windows'
         shell: bash
@@ -156,6 +175,7 @@ jobs:
 
   publish:
     needs: build
+    if: ${{ !inputs.windows_only }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout v4agent
