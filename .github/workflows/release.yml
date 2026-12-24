@@ -69,15 +69,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: michelyamagishi/v4zip
+          ref: v3.2
           path: v4zip
-
-      - name: Select v4zip 3.2 dual-profile branch when PR #3 is not yet on main
-        shell: bash
-        run: |
-          if [ ! -f "${{ github.workspace }}/v4zip/include/v4zip/ontology/decoded_founder_store.hpp" ]; then
-            git -C "${{ github.workspace }}/v4zip" fetch origin feat/v3.2-ontological-gpu --depth=1
-            git -C "${{ github.workspace }}/v4zip" checkout FETCH_HEAD
-          fi
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -187,15 +180,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: michelyamagishi/v4zip
+          ref: v3.2
           path: v4zip
-
-      - name: Select v4zip 3.2 dual-profile branch when PR #3 is not yet on main
-        shell: bash
-        run: |
-          if [ ! -f "${{ github.workspace }}/v4zip/include/v4zip/ontology/decoded_founder_store.hpp" ]; then
-            git -C "${{ github.workspace }}/v4zip" fetch origin feat/v3.2-ontological-gpu --depth=1
-            git -C "${{ github.workspace }}/v4zip" checkout FETCH_HEAD
-          fi
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
