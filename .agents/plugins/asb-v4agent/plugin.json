@@ -1,12 +1,12 @@
 {
   "name": "asb-v4agent",
-  "displayName": "ASB Workspace Binding (v4agent)",
-  "version": "0.1.0",
-  "description": "Project-scoped ASB MCP servers and engineering guardrails bound to workspace_id=v4agent, isolating Kanban, Code, and Workspace tools from other concurrent ASB sessions.",
+  "displayName": "UKAR Workspace Binding (v4agent)",
+  "version": "0.2.0",
+  "description": "Project-scoped UKAR MCP servers and engineering guardrails bound to workspace_id=v4agent, isolating Kanban, Code, and Workspace tools from other concurrent UKAR sessions.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "View the v4agent Kanban board and import pending cards from docs/kanban-plan-v4agent.md",
-    "Start V4A-001: bootstrap Cargo workspace and v4zip-sys in-memory FFI",
-    "Run ASB domainmap and conformance checks on workspace v4agent"
+    "View the v4agent Kanban board statistics via v4agent-ukar-kanban",
+    "Resume the latest session handoff for workspace v4agent via v4agent-ukar-code",
+    "Run UKAR domainmap and conformance checks on workspace v4agent"
   ]
 }

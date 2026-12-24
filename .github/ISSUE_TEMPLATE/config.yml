@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Practical Use Cases & MCP Setup Wiki
+    url: https://github.com/samuraisatoshi/v4agent/wiki/Practical-Use-Cases
+    about: Read step-by-step MCP setup, I/O flows, and automation scripts before filing an issue.

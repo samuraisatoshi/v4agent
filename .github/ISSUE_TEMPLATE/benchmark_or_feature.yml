@@ -1,0 +1,32 @@
+name: Benchmark or Feature Request
+description: Request a new workflow, MCP capability, or benchmark on a public dataset.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Use Case or Dataset
+      description: Describe the biological workflow or public dataset (accession and size).
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Change or Benchmark Request
+      description: State what behavior or measurement you need.
+    validations:
+      required: true
+  - type: textarea
+    id: io_expectations
+    attributes:
+      label: Input and Output Expectations
+      description: Define expected inputs, output format, and bounded memory or latency goals.
+    validations:
+      required: true
+  - type: input
+    id: workbench
+    attributes:
+      label: Target Workbench or Pipeline
+      description: Name the MCP/ACP client, CLI pipeline, or C99 caller (if applicable).
+    validations:
+      required: false

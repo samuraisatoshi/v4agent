@@ -28,7 +28,7 @@ v4agent doctor --archive-dir /data/genomes
 
 ### Build From Source (Optional)
 
-Ensure the sibling [`v4zip`](https://github.com/michelyamagishi/v4zip) repository is available (set `V4ZIP_SRC_DIR` if it lives outside the parent directory). `v4zip-sys` links static vendored `zstd-sys` automatically. While `v4zip` PR #3 remains open, checkout `feat/v3.2-ontological-gpu` in the sibling clone (`git -C ../v4zip checkout feat/v3.2-ontological-gpu`).
+Ensure the sibling [`v4zip`](https://github.com/michelyamagishi/v4zip) repository is available (set `V4ZIP_SRC_DIR` if it lives outside the parent directory). `v4zip-sys` links static vendored `zstd-sys` automatically. Checkout tag `v3.2` or `main` in the sibling clone (`git -C ../v4zip checkout v3.2`).
 
 ```sh
 cargo build --release --workspace
