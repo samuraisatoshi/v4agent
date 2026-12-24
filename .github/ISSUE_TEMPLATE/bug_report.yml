@@ -1,0 +1,41 @@
+name: Bug Report
+description: Report a defect in v4agent, v4stream, v4stream-ffi, or the MCP/ACP interface.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Describe the defect in one or two short sentences.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction Steps
+      description: List the exact steps needed to reproduce the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command or MCP Payload
+      description: Paste the CLI command or JSON-RPC MCP call you executed.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs Actual Output
+      description: Show the expected behavior and the actual output or error.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Provide OS, CPU architecture, `v4agent --version`, and `v4agent doctor --json` output.
+      render: shell
+    validations:
+      required: true

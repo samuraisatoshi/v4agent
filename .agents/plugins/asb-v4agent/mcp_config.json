@@ -1,88 +1,25 @@
 {
   "mcpServers": {
-    "v4agent-asb-code": {
-      "command": "node",
-      "args": [
-        "/Users/jfoc/.gemini/config/asb-agy-mcp-shim.mjs",
-        "/Users/jfoc/Development/go/asb-mcp-go/mcp/asb-code.js"
-      ],
-      "env": {
-        "ASB_ADDR": "127.0.0.1:6583",
-        "ASB_CORE_URL": "http://127.0.0.1:6583",
-        "ASB_WORKSPACE_ID": "v4agent"
-      }
+    "v4agent-ukar-code": {
+      "url": "http://127.0.0.1:6583/mcp/code?tool_style=underscore&workspace_id=v4agent"
     },
-    "v4agent-asb-data": {
-      "command": "node",
-      "args": [
-        "/Users/jfoc/.gemini/config/asb-agy-mcp-shim.mjs",
-        "/Users/jfoc/Development/go/asb-mcp-go/mcp/asb-data.js"
-      ],
-      "env": {
-        "ASB_ADDR": "127.0.0.1:6583",
-        "ASB_CORE_URL": "http://127.0.0.1:6583",
-        "ASB_WORKSPACE_ID": "v4agent"
-      }
+    "v4agent-ukar-data": {
+      "url": "http://127.0.0.1:6583/mcp/data?tool_style=underscore&workspace_id=v4agent"
     },
-    "v4agent-asb-infra": {
-      "command": "node",
-      "args": [
-        "/Users/jfoc/.gemini/config/asb-agy-mcp-shim.mjs",
-        "/Users/jfoc/Development/go/asb-mcp-go/mcp/asb-infra.js"
-      ],
-      "env": {
-        "ASB_ADDR": "127.0.0.1:6583",
-        "ASB_CORE_URL": "http://127.0.0.1:6583",
-        "ASB_WORKSPACE_ID": "v4agent"
-      }
+    "v4agent-ukar-infra": {
+      "url": "http://127.0.0.1:6583/mcp/infra?tool_style=underscore&workspace_id=v4agent"
     },
-    "v4agent-asb-kanban": {
-      "command": "node",
-      "args": [
-        "/Users/jfoc/.gemini/config/asb-agy-mcp-shim.mjs",
-        "/Users/jfoc/Development/go/asb-mcp-go/mcp/asb-kanban.js"
-      ],
-      "env": {
-        "ASB_ADDR": "127.0.0.1:6583",
-        "ASB_CORE_URL": "http://127.0.0.1:6583",
-        "ASB_WORKSPACE_ID": "v4agent"
-      }
+    "v4agent-ukar-kanban": {
+      "url": "http://127.0.0.1:6583/mcp/kanban?tool_style=underscore&workspace_id=v4agent"
     },
-    "v4agent-asb-security": {
-      "command": "node",
-      "args": [
-        "/Users/jfoc/.gemini/config/asb-agy-mcp-shim.mjs",
-        "/Users/jfoc/Development/go/asb-mcp-go/mcp/asb-security.js"
-      ],
-      "env": {
-        "ASB_ADDR": "127.0.0.1:6583",
-        "ASB_CORE_URL": "http://127.0.0.1:6583",
-        "ASB_WORKSPACE_ID": "v4agent"
-      }
+    "v4agent-ukar-security": {
+      "url": "http://127.0.0.1:6583/mcp/security?tool_style=underscore&workspace_id=v4agent"
     },
-    "v4agent-asb-system": {
-      "command": "node",
-      "args": [
-        "/Users/jfoc/.gemini/config/asb-agy-mcp-shim.mjs",
-        "/Users/jfoc/Development/go/asb-mcp-go/mcp/asb-system.js"
-      ],
-      "env": {
-        "ASB_ADDR": "127.0.0.1:6583",
-        "ASB_CORE_URL": "http://127.0.0.1:6583",
-        "ASB_WORKSPACE_ID": "v4agent"
-      }
+    "v4agent-ukar-system": {
+      "url": "http://127.0.0.1:6583/mcp/system?tool_style=underscore&workspace_id=v4agent"
     },
-    "v4agent-asb-workspace": {
-      "command": "node",
-      "args": [
-        "/Users/jfoc/.gemini/config/asb-agy-mcp-shim.mjs",
-        "/Users/jfoc/Development/go/asb-mcp-go/mcp/asb-workspace.js"
-      ],
-      "env": {
-        "ASB_ADDR": "127.0.0.1:6583",
-        "ASB_CORE_URL": "http://127.0.0.1:6583",
-        "ASB_WORKSPACE_ID": "v4agent"
-      }
+    "v4agent-ukar-workspace": {
+      "url": "http://127.0.0.1:6583/mcp/workspace?tool_style=underscore&workspace_id=v4agent"
     }
   }
 }
