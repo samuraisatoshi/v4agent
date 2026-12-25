@@ -2,7 +2,7 @@
 
 1. **UKAR Workspace Isolation**:
    - Always use the project-scoped `v4agent-ukar-*` MCP servers (`v4agent-ukar-kanban`, `v4agent-ukar-workspace`, `v4agent-ukar-code`, `v4agent-ukar-data`, `v4agent-ukar-infra`, `v4agent-ukar-security`, `v4agent-ukar-system`) instead of unprefixed global `ukar-*` servers.
-   - Always pass `workspace_id: "v4agent"` (`workspaceId: "v4agent"`) on UKAR orchestrator operations. Component workspaces are `v4zip` (`/Users/jfoc/Development/v4zip`) and `v4stream` (`/Users/jfoc/Development/v4agent/crates/v4stream`).
+   - Always pass `workspace_id: "v4agent"` (`workspaceId: "v4agent"`) on UKAR orchestrator operations. Component workspaces are `v4zip` (`$HOME/Development/v4zip`) and `v4stream` (`<repo>/crates/v4stream`).
 
 2. **Strict Acyclic Architecture (DDD / Hexagonal / SOLID)**:
    - `crates/v4stream`, `crates/v4stream-ffi`, `crates/v4proto`, and `crates/v4zip-sys` MUST NOT depend on `crates/v4agent`, LLM/MCP/ACP libraries, or `tokio`/`tonic`.
