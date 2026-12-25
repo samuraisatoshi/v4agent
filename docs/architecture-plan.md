@@ -1,6 +1,6 @@
 # Architecture and Execution Plan — `v4stream` and `v4agent`
 
-This specification defines the execution sequence, crate boundaries, binary contracts, and formal invariants for the `v4agent` orchestrator workspace (`/Users/jfoc/Development/v4agent`) and its upstream `v4zip` codec component (`/Users/jfoc/Development/v4zip`).
+This specification defines the execution sequence, crate boundaries, binary contracts, and formal invariants for the `v4agent` orchestrator workspace (`<repo>`) and its upstream `v4zip` codec component (`$HOME/Development/v4zip`).
 
 ---
 
