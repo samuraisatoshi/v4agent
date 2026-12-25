@@ -1,6 +1,6 @@
 # `asb-v4agent` Workspace Plugin
 
-Project-scoped Antigravity plugin for `/Users/jfoc/Development/v4agent`.
+Project-scoped Antigravity plugin for `<repo>`.
 
 ## What It Provides
 

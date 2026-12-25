@@ -1,7 +1,7 @@
 # ASB Kanban Backlog — Workspace `v4agent`
 
-Target ASB Orchestrator Workspace: **`v4agent`** (`/Users/jfoc/Development/v4agent`)  
-Component Workspaces: **`v4zip`** (`/Users/jfoc/Development/v4zip`), **`v4stream`** (`/Users/jfoc/Development/v4agent/crates/v4stream`)  
+Target ASB Orchestrator Workspace: **`v4agent`** (`<repo>`)  
+Component Workspaces: **`v4zip`** (`$HOME/Development/v4zip`), **`v4stream`** (`<repo>/crates/v4stream`)  
 Scope Specification: [`docs/architecture-plan.md`](architecture-plan.md)
 
 All card descriptions (`<= 25` words/sentence) and acceptance criteria (`<= 20` words/sentence, `<= 6` items) conform to **ASB Card Policy v2 (ASD-STE1000)**.
